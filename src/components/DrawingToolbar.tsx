@@ -142,6 +142,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
 
   // COLLAPSED STATE: Floating sleek left-edge tab so canvas gets 100% width
   if (collapsed) {
+    const canUseHand = boardMode === 'infinite';
     return (
       <div className="fixed left-[max(0.5rem,env(safe-area-inset-left))] top-1/2 -translate-y-1/2 z-30 flex flex-col items-center gap-1.5 py-2 px-1.5 rounded-2xl bg-white/95 border border-slate-200/90 shadow-lg">
         <button
@@ -149,7 +150,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
           onClick={onToggleCollapse}
           title="Buka Mini Sidebar Alat Tulis"
           aria-label="Buka Sidebar Alat Tulis"
-          className="w-8 py-1.5 rounded-xl hover:bg-slate-100 flex flex-col items-center gap-2 text-slate-700 transition-all active:scale-95"
+          className="w-8 py-1.5 rounded-xl hover:bg-slate-100 flex flex-col items-center gap-2 text-slate-700 transition-all active:scale-95 cursor-pointer"
         >
           <PanelLeftOpen className="w-4 h-4 text-teal-600" />
           <span className="w-5 h-px bg-slate-200" aria-hidden="true" />
@@ -162,13 +163,70 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
 
         <span className="w-5 h-px bg-slate-200" aria-hidden="true" />
 
+        {/* Quick-access pinned tools: Pilih & Geser Objek, Geser Kanvas, Spidol */}
+        <button
+          type="button"
+          onClick={() => onSelectTool('select')}
+          aria-pressed={activeTool === 'select'}
+          title="Pilih & Geser Objek"
+          aria-label="Pilih & Geser Objek"
+          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            activeTool === 'select'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <MousePointer2 className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (canUseHand) onSelectTool('hand');
+          }}
+          disabled={!canUseHand}
+          aria-pressed={activeTool === 'hand'}
+          title={
+            canUseHand
+              ? 'Geser Kanvas (H / Spasi)'
+              : 'Geser Kanvas (aktif di mode Kanvas Bebas)'
+          }
+          aria-label="Geser Kanvas"
+          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 ${
+            activeTool === 'hand'
+              ? 'bg-teal-600 text-white shadow-xs cursor-pointer'
+              : canUseHand
+              ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
+              : 'text-slate-400 opacity-40 cursor-not-allowed'
+          }`}
+        >
+          <Hand className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelectTool('pen')}
+          aria-pressed={activeTool === 'pen'}
+          title="Spidol"
+          aria-label="Spidol"
+          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            activeTool === 'pen'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <PenTool className="w-4 h-4" />
+        </button>
+
+        <span className="w-5 h-px bg-slate-200" aria-hidden="true" />
+
         <button
           type="button"
           onClick={onToggleSmoothWriting}
           aria-pressed={smoothWriting}
           title={`Haluskan Tulisan (${smoothWriting ? 'AKTIF' : 'MATI'})`}
           aria-label={`Haluskan Tulisan ${smoothWriting ? 'Aktif' : 'Mati'}`}
-          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 ${
+          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
             smoothWriting
               ? 'bg-teal-600 text-white shadow-xs'
               : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
@@ -183,7 +241,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
           aria-pressed={shapeSnap}
           title={`Rapikan Bentuk (${shapeSnap ? 'AKTIF' : 'MATI'})`}
           aria-label={`Rapikan Bentuk ${shapeSnap ? 'Aktif' : 'Mati'}`}
-          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 ${
+          className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
             shapeSnap
               ? 'bg-slate-900 text-teal-300 shadow-xs'
               : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
