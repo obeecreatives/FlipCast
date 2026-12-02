@@ -60,7 +60,7 @@ function encodeCanvasCompact(canvas: HTMLCanvasElement): string {
  */
 export async function createImageElementFromBlob(
   blob: Blob,
-  options?: { centerX?: number; centerY?: number }
+  options?: { centerX?: number; centerY?: number; infiniteMode?: boolean }
 ): Promise<ImageElement> {
   if (!blob.type.startsWith('image/')) {
     throw new Error('File yang dipilih bukan gambar.');
@@ -123,12 +123,12 @@ export async function createImageElementFromBlob(
 
   const targetCx = options?.centerX ?? VIRTUAL_WIDTH / 2;
   const targetCy = options?.centerY ?? VIRTUAL_HEIGHT / 2;
-  const x = Math.round(
-    Math.max(24, Math.min(VIRTUAL_WIDTH - displayW - 24, targetCx - displayW / 2))
-  );
-  const y = Math.round(
-    Math.max(24, Math.min(VIRTUAL_HEIGHT - displayH - 24, targetCy - displayH / 2))
-  );
+  const x = options?.infiniteMode
+    ? Math.round(targetCx - displayW / 2)
+    : Math.round(Math.max(24, Math.min(VIRTUAL_WIDTH - displayW - 24, targetCx - displayW / 2)));
+  const y = options?.infiniteMode
+    ? Math.round(targetCy - displayH / 2)
+    : Math.round(Math.max(24, Math.min(VIRTUAL_HEIGHT - displayH - 24, targetCy - displayH / 2)));
 
   return {
     id: createId('img'),

@@ -1,10 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  GitBranch,
   ImagePlus,
+  Maximize,
+  Minus,
   Move,
   Pencil,
+  Plus,
   RotateCcw,
   Shapes,
   Trash2,
@@ -13,6 +19,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  computeElementsBoundingBox,
   findHitElementId,
   getElementBounds,
   LaserTrailPoint,
@@ -21,6 +28,16 @@ import {
   translateElement,
 } from '../lib/canvasRenderer';
 import { createImageElementFromBlob } from '../lib/imageUtils';
+import {
+  addMindMapChildNode,
+  addMindMapSiblingNode,
+  computeMindMapLayout,
+  deleteMindMapNode,
+  findMindMapNode,
+  hitTestMindMap,
+  toggleMindMapNodeCollapse,
+  updateMindMapNodeText,
+} from '../lib/mindMap';
 import { detectAndSnapShape, snapLineEndpointAngle } from '../lib/shapeSnap';
 import {
   appendFreehandPoint,
@@ -30,9 +47,12 @@ import {
 import {
   CanvasElement,
   createId,
+  DEFAULT_INFINITE_VIEWPORT,
   FontSizeKey,
   ImageElement,
+  InfiniteViewport,
   LaserElement,
+  MindMapElement,
   PaperBackground,
   ShapeElement,
   STICKY_COLORS,
@@ -59,6 +79,10 @@ interface WhiteboardCanvasProps {
   smoothWriting?: boolean;
   shapeSnap?: boolean;
   readOnly: boolean;
+  infiniteMode?: boolean;
+  viewport?: InfiniteViewport;
+  onViewportChange?: (vp: InfiniteViewport, forceSync?: boolean) => void;
+  allowLocalPanZoom?: boolean;
   onAddElement: (el: CanvasElement) => void;
   onUpdateElement: (el: CanvasElement) => void;
   onRemoveElement: (id: string) => void;
@@ -86,8 +110,23 @@ interface FloatingStickyEditorState {
   fontSize: number;
 }
 
+interface FloatingMindMapNodeEditorState {
+  elementId: string;
+  nodeId: string;
+  text: string;
+  wx: number;
+  wy: number;
+  width: number;
+}
+
 const DEFAULT_STICKY_WIDTH = 240;
 const DEFAULT_STICKY_HEIGHT = 172;
+const MIN_INFINITE_ZOOM = 0.25;
+const MAX_INFINITE_ZOOM = 3.0;
+
+function clampZoom(z: number): number {
+  return Math.max(MIN_INFINITE_ZOOM, Math.min(MAX_INFINITE_ZOOM, Math.round(z * 1000) / 1000));
+}
 
 export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   background,
@@ -101,6 +140,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   smoothWriting = true,
   shapeSnap = true,
   readOnly,
+  infiniteMode = false,
+  viewport = DEFAULT_INFINITE_VIEWPORT,
+  onViewportChange,
+  allowLocalPanZoom = false,
   onAddElement,
   onUpdateElement,
   onRemoveElement,
@@ -111,14 +154,20 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mindMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const [displaySize, setDisplaySize] = useState({ width: 960, height: 540 });
   const [liveElement, setLiveElement] = useState<CanvasElement | null>(null);
   const [hoveredEraseId, setHoveredEraseId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedMindMapNodeId, setSelectedMindMapNodeId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [textEditor, setTextEditor] = useState<FloatingTextEditorState | null>(null);
   const [stickyEditor, setStickyEditor] = useState<FloatingStickyEditorState | null>(null);
+  const [mindMapNodeEditor, setMindMapNodeEditor] =
+    useState<FloatingMindMapNodeEditorState | null>(null);
+  const [isSpacePanning, setIsSpacePanning] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
   const [imageRenderTick, setImageRenderTick] = useState(0);
   const [laserFrameTick, setLaserFrameTick] = useState(0);
   const [isDragOverImage, setIsDragOverImage] = useState(false);
@@ -128,10 +177,31 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     originalStroke: StrokeElement;
   } | null>(null);
 
+  const canPanZoom = infiniteMode && (!readOnly || allowLocalPanZoom);
+  const viewportRef = useRef<InfiniteViewport>(viewport);
+  viewportRef.current = viewport;
+  const onViewportChangeRef = useRef(onViewportChange);
+  onViewportChangeRef.current = onViewportChange;
+  const isSpacePanningRef = useRef(false);
+
   // Refs for low-latency pointer tracking without re-creating handlers
   const isDrawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const draftElementRef = useRef<CanvasElement | null>(null);
+  const panStateRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startCx: number;
+    startCy: number;
+  } | null>(null);
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    startViewport: InfiniteViewport;
+  } | null>(null);
   const draggingObjectRef = useRef<{
     original: CanvasElement;
     startX: number;
@@ -139,6 +209,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     moved: boolean;
     wasAlreadySelected: boolean;
     openEditorOnTap: boolean;
+    mindMapNodeId?: string;
   } | null>(null);
   const erasedInDragRef = useRef<Set<string>>(new Set());
 
@@ -281,6 +352,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   useEffect(() => {
     if (activeTool !== 'select' || readOnly) {
       setSelectedId(null);
+      setSelectedMindMapNodeId(null);
+      setMindMapNodeEditor(null);
     }
   }, [activeTool, readOnly]);
 
@@ -288,12 +361,98 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   useEffect(() => {
     if (selectedId && !elements.some((el) => el.id === selectedId)) {
       setSelectedId(null);
+      setSelectedMindMapNodeId(null);
+      setMindMapNodeEditor(null);
     }
   }, [elements, selectedId]);
 
-  // Keyboard Delete/Backspace removes the selected object when not typing
+  // Spacebar hold temporary panning in Infinite Canvas mode
   useEffect(() => {
-    if (!selectedId || readOnly || textEditor || stickyEditor) return;
+    if (!canPanZoom) {
+      isSpacePanningRef.current = false;
+      setIsSpacePanning(false);
+      return;
+    }
+
+    const isTypingTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(
+        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !e.repeat && !isTypingTarget(e.target)) {
+        if (textEditor || stickyEditor || mindMapNodeEditor) return;
+        e.preventDefault();
+        isSpacePanningRef.current = true;
+        setIsSpacePanning(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        isSpacePanningRef.current = false;
+        setIsSpacePanning(false);
+      }
+    };
+    const onBlur = () => {
+      isSpacePanningRef.current = false;
+      setIsSpacePanning(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [canPanZoom, textEditor, stickyEditor, mindMapNodeEditor]);
+
+  // Wheel Pan & Ctrl+Wheel Cursor-Anchored Zoom in Infinite Canvas mode
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !canPanZoom) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) {
+        return;
+      }
+      e.preventDefault();
+      const vp = viewportRef.current;
+      const emit = onViewportChangeRef.current;
+      if (!emit) return;
+
+      if (e.ctrlKey || e.metaKey) {
+        const rect = container.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const worldX = vp.cx + (sx - rect.width / 2) / vp.zoom;
+        const worldY = vp.cy + (sy - rect.height / 2) / vp.zoom;
+        const nextZoom = clampZoom(vp.zoom * Math.exp(-e.deltaY * 0.0025));
+        const nextCx = worldX - (sx - rect.width / 2) / nextZoom;
+        const nextCy = worldY - (sy - rect.height / 2) / nextZoom;
+        emit({ cx: Math.round(nextCx), cy: Math.round(nextCy), zoom: nextZoom });
+      } else {
+        const dx = e.shiftKey && Math.abs(e.deltaX) < 0.5 ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && Math.abs(e.deltaX) < 0.5 ? 0 : e.deltaY;
+        emit({
+          cx: Math.round(vp.cx + dx / vp.zoom),
+          cy: Math.round(vp.cy + dy / vp.zoom),
+          zoom: vp.zoom,
+        });
+      }
+    };
+
+    container.addEventListener('wheel', onWheel, { passive: false });
+    return () => container.removeEventListener('wheel', onWheel);
+  }, [canPanZoom]);
+
+  // Keyboard Delete/Backspace removes the selected object (or selected Mind Map node) when not typing
+  useEffect(() => {
+    if (!selectedId || readOnly || textEditor || stickyEditor || mindMapNodeEditor) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -304,15 +463,36 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
+        const currentEl = elements.find((el) => el.id === selectedId);
+        if (currentEl?.type === 'mindmap' && selectedMindMapNodeId && selectedMindMapNodeId !== currentEl.root.id) {
+          const nextRoot = deleteMindMapNode(currentEl.root, selectedMindMapNodeId);
+          if (nextRoot) {
+            onUpdateElement({ ...currentEl, root: nextRoot });
+            setSelectedMindMapNodeId(nextRoot.id);
+            return;
+          }
+        }
         onRemoveElement(selectedId);
         setSelectedId(null);
+        setSelectedMindMapNodeId(null);
       } else if (e.key === 'Escape') {
         setSelectedId(null);
+        setSelectedMindMapNodeId(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedId, readOnly, textEditor, stickyEditor, onRemoveElement]);
+  }, [
+    selectedId,
+    selectedMindMapNodeId,
+    elements,
+    readOnly,
+    textEditor,
+    stickyEditor,
+    mindMapNodeEditor,
+    onRemoveElement,
+    onUpdateElement,
+  ]);
 
   // Keep canvas pixel resolution sharp and strictly 16:9 across resizes & device auto-rotations
   useEffect(() => {
@@ -372,19 +552,57 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     }
 
     ctx.save();
-    ctx.setTransform(targetW / VIRTUAL_WIDTH, 0, 0, targetH / VIRTUAL_HEIGHT, 0, 0);
-    renderBoardCanvas(ctx, background, elements, {
-      liveElement,
-      remoteLiveElement,
-      localLaserTrail: localLaserTrailRef.current,
-      remoteLaserTrail: remoteLaserTrailRef.current,
-      laserNow: performance.now(),
-      hoveredEraseId: activeTool === 'eraser' ? hoveredEraseId : null,
-      editingTextId: textEditor?.id ?? stickyEditor?.id ?? null,
-      selectedElementId: !readOnly && activeTool === 'select' ? selectedId : null,
-      hiddenElementId: draggingId,
-      showTextFrames: !readOnly && activeTool === 'text',
-    });
+    if (infiniteMode) {
+      const { cx, cy, zoom } = viewport;
+      const scaleXRatio = targetW / Math.max(1, displaySize.width);
+      const scaleYRatio = targetH / Math.max(1, displaySize.height);
+      ctx.setTransform(
+        scaleXRatio * zoom,
+        0,
+        0,
+        scaleYRatio * zoom,
+        scaleXRatio * (displaySize.width / 2 - cx * zoom),
+        scaleYRatio * (displaySize.height / 2 - cy * zoom)
+      );
+
+      const halfW = displaySize.width / (2 * zoom) + 64;
+      const halfH = displaySize.height / (2 * zoom) + 64;
+
+      renderBoardCanvas(ctx, background, elements, {
+        liveElement,
+        remoteLiveElement,
+        localLaserTrail: localLaserTrailRef.current,
+        remoteLaserTrail: remoteLaserTrailRef.current,
+        laserNow: performance.now(),
+        hoveredEraseId: activeTool === 'eraser' ? hoveredEraseId : null,
+        editingTextId: textEditor?.id ?? stickyEditor?.id ?? null,
+        selectedElementId: !readOnly && activeTool === 'select' ? selectedId : null,
+        selectedMindMapNodeId: !readOnly && activeTool === 'select' ? selectedMindMapNodeId : null,
+        hiddenElementId: draggingId,
+        showTextFrames: !readOnly && activeTool === 'text',
+        infiniteWorldRect: {
+          minX: cx - halfW,
+          maxX: cx + halfW,
+          minY: cy - halfH,
+          maxY: cy + halfH,
+        },
+      });
+    } else {
+      ctx.setTransform(targetW / VIRTUAL_WIDTH, 0, 0, targetH / VIRTUAL_HEIGHT, 0, 0);
+      renderBoardCanvas(ctx, background, elements, {
+        liveElement,
+        remoteLiveElement,
+        localLaserTrail: localLaserTrailRef.current,
+        remoteLaserTrail: remoteLaserTrailRef.current,
+        laserNow: performance.now(),
+        hoveredEraseId: activeTool === 'eraser' ? hoveredEraseId : null,
+        editingTextId: textEditor?.id ?? stickyEditor?.id ?? null,
+        selectedElementId: !readOnly && activeTool === 'select' ? selectedId : null,
+        selectedMindMapNodeId: !readOnly && activeTool === 'select' ? selectedMindMapNodeId : null,
+        hiddenElementId: draggingId,
+        showTextFrames: !readOnly && activeTool === 'text',
+      });
+    }
     ctx.restore();
   }, [
     background,
@@ -395,9 +613,12 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     textEditor?.id,
     stickyEditor?.id,
     selectedId,
+    selectedMindMapNodeId,
     draggingId,
     activeTool,
     readOnly,
+    infiniteMode,
+    viewport,
     displaySize,
     imageRenderTick,
     laserFrameTick,
@@ -421,17 +642,53 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     }
   }, [stickyEditor?.id, stickyEditor?.x, stickyEditor?.y]);
 
-  const toVirtualCoords = useCallback((clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    const x = ((clientX - rect.left) / rect.width) * VIRTUAL_WIDTH;
-    const y = ((clientY - rect.top) / rect.height) * VIRTUAL_HEIGHT;
-    return {
-      x: Math.max(0, Math.min(VIRTUAL_WIDTH, x)),
-      y: Math.max(0, Math.min(VIRTUAL_HEIGHT, y)),
-    };
-  }, []);
+  // Focus input when opening inline Mind Map node editor
+  useEffect(() => {
+    if (mindMapNodeEditor && mindMapInputRef.current) {
+      mindMapInputRef.current.focus();
+      mindMapInputRef.current.select();
+    }
+  }, [mindMapNodeEditor?.elementId, mindMapNodeEditor?.nodeId]);
+
+  const toVirtualCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: 0, y: 0 };
+      const rect = canvas.getBoundingClientRect();
+      if (infiniteMode) {
+        const vp = viewportRef.current;
+        const sx = clientX - rect.left;
+        const sy = clientY - rect.top;
+        return {
+          x: vp.cx + (sx - rect.width / 2) / vp.zoom,
+          y: vp.cy + (sy - rect.height / 2) / vp.zoom,
+        };
+      }
+      const x = ((clientX - rect.left) / rect.width) * VIRTUAL_WIDTH;
+      const y = ((clientY - rect.top) / rect.height) * VIRTUAL_HEIGHT;
+      return {
+        x: Math.max(0, Math.min(VIRTUAL_WIDTH, x)),
+        y: Math.max(0, Math.min(VIRTUAL_HEIGHT, y)),
+      };
+    },
+    [infiniteMode]
+  );
+
+  const worldToScreenPx = useCallback(
+    (wx: number, wy: number) => {
+      if (infiniteMode) {
+        return {
+          x: (wx - viewport.cx) * viewport.zoom + displaySize.width / 2,
+          y: (wy - viewport.cy) * viewport.zoom + displaySize.height / 2,
+        };
+      }
+      return {
+        x: (wx / VIRTUAL_WIDTH) * displaySize.width,
+        y: (wy / VIRTUAL_HEIGHT) * displaySize.height,
+      };
+    },
+    [infiniteMode, viewport, displaySize]
+  );
 
   const commitTextEditor = useCallback(() => {
     if (!textEditor) return;
@@ -491,43 +748,92 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     setStickyEditor(null);
   }, [onAddElement, onRemoveElement, onUpdateElement, stickyEditor]);
 
-  const openEditorForElement = useCallback((el: CanvasElement) => {
-    if (el.type === 'text') {
-      setTextEditor({
-        id: el.id,
-        x: el.x,
-        y: el.y,
-        text: el.text,
-        color: el.color,
-        fontSize: el.fontSize,
-      });
-    } else if (el.type === 'sticky') {
-      setStickyEditor({
-        id: el.id,
-        x: el.x,
-        y: el.y,
-        width: el.width,
-        height: el.height,
-        text: el.text,
-        bgColor: el.bgColor,
-        fontSize: el.fontSize,
-      });
+  const commitMindMapNodeEditor = useCallback(() => {
+    if (!mindMapNodeEditor) return;
+    const targetEl = elements.find(
+      (el): el is MindMapElement => el.id === mindMapNodeEditor.elementId && el.type === 'mindmap'
+    );
+    if (targetEl) {
+      const nextRoot = updateMindMapNodeText(
+        targetEl.root,
+        mindMapNodeEditor.nodeId,
+        mindMapNodeEditor.text
+      );
+      onUpdateElement({ ...targetEl, root: nextRoot });
     }
+    setMindMapNodeEditor(null);
+  }, [elements, mindMapNodeEditor, onUpdateElement]);
+
+  const openMindMapNodeEditor = useCallback((mm: MindMapElement, nodeId: string) => {
+    const ctx = canvasRef.current?.getContext('2d') || null;
+    const layout = computeMindMapLayout(mm, ctx);
+    const laidOut = layout.nodes.find((n) => n.nodeId === nodeId);
+    const targetNode = findMindMapNode(mm.root, nodeId);
+    if (!laidOut || !targetNode) return;
+    setMindMapNodeEditor({
+      elementId: mm.id,
+      nodeId,
+      text: targetNode.text,
+      wx: laidOut.x,
+      wy: laidOut.y,
+      width: Math.max(180, laidOut.width),
+    });
   }, []);
+
+  const openEditorForElement = useCallback(
+    (el: CanvasElement, mindMapNodeId?: string) => {
+      if (el.type === 'text') {
+        setTextEditor({
+          id: el.id,
+          x: el.x,
+          y: el.y,
+          text: el.text,
+          color: el.color,
+          fontSize: el.fontSize,
+        });
+      } else if (el.type === 'sticky') {
+        setStickyEditor({
+          id: el.id,
+          x: el.x,
+          y: el.y,
+          width: el.width,
+          height: el.height,
+          text: el.text,
+          bgColor: el.bgColor,
+          fontSize: el.fontSize,
+        });
+      } else if (el.type === 'mindmap') {
+        openMindMapNodeEditor(el, mindMapNodeId || el.root.id);
+      }
+    },
+    [openMindMapNodeEditor]
+  );
 
   const handleDuplicateSelected = useCallback(() => {
     if (!selectedId) return;
     const found = elements.find((el) => el.id === selectedId);
     if (!found) return;
     const ctx = canvasRef.current?.getContext('2d') || null;
-    const moved = translateElement(found, 28, 28, ctx);
+    const offset = found.type === 'mindmap' ? 42 : 28;
+    const moved = translateElement(found, offset, offset, ctx, infiniteMode);
     const clone: CanvasElement = {
       ...moved,
-      id: createId(found.type === 'sticky' ? 'stk' : found.type === 'text' ? 'txt' : 'el'),
+      id: createId(
+        found.type === 'sticky'
+          ? 'stk'
+          : found.type === 'text'
+          ? 'txt'
+          : found.type === 'mindmap'
+          ? 'mm'
+          : 'el'
+      ),
     };
     onAddElement(clone);
     setSelectedId(clone.id);
-  }, [elements, onAddElement, selectedId]);
+    if (clone.type === 'mindmap') {
+      setSelectedMindMapNodeId(clone.root.id);
+    }
+  }, [elements, infiniteMode, onAddElement, selectedId]);
 
   const handleRecolorSelectedSticky = useCallback(
     (bg: string) => {
@@ -557,8 +863,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         found.naturalWidth && found.naturalHeight
           ? found.naturalWidth / found.naturalHeight
           : found.width / Math.max(1, found.height);
-      const maxW = VIRTUAL_WIDTH - 32;
-      const maxH = VIRTUAL_HEIGHT - 32;
+      const maxW = infiniteMode ? 1960 : VIRTUAL_WIDTH - 32;
+      const maxH = infiniteMode ? 1960 : VIRTUAL_HEIGHT - 32;
       let nextW = Math.round(found.width * scaleFactor);
       let nextH = Math.round(nextW / Math.max(0.1, aspect));
 
@@ -581,8 +887,12 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       const cx = found.x + found.width / 2;
       const cy = found.y + found.height / 2;
-      const nextX = Math.max(16, Math.min(VIRTUAL_WIDTH - nextW - 16, Math.round(cx - nextW / 2)));
-      const nextY = Math.max(16, Math.min(VIRTUAL_HEIGHT - nextH - 16, Math.round(cy - nextH / 2)));
+      const nextX = infiniteMode
+        ? Math.round(cx - nextW / 2)
+        : Math.max(16, Math.min(VIRTUAL_WIDTH - nextW - 16, Math.round(cx - nextW / 2)));
+      const nextY = infiniteMode
+        ? Math.round(cy - nextH / 2)
+        : Math.max(16, Math.min(VIRTUAL_HEIGHT - nextH - 16, Math.round(cy - nextH / 2)));
 
       onUpdateElement({
         ...found,
@@ -592,8 +902,53 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         height: nextH,
       });
     },
-    [elements, onUpdateElement, selectedId]
+    [elements, infiniteMode, onUpdateElement, selectedId]
   );
+
+  // Zoom / Fit helpers for NotebookLM-style bottom-right controls
+  const handleZoomByFactor = useCallback((factor: number) => {
+    const emit = onViewportChangeRef.current;
+    if (!emit) return;
+    const vp = viewportRef.current;
+    const nextZoom = clampZoom(vp.zoom * factor);
+    emit({ ...vp, zoom: nextZoom }, true);
+  }, []);
+
+  const handleFitAllInfinite = useCallback(() => {
+    const emit = onViewportChangeRef.current;
+    if (!emit) return;
+    const ctx = canvasRef.current?.getContext('2d') || null;
+    const bbox = computeElementsBoundingBox(elements, ctx);
+    if (!bbox) {
+      emit({ ...DEFAULT_INFINITE_VIEWPORT }, true);
+      return;
+    }
+    const pad = 96;
+    const availW = Math.max(200, displaySize.width - pad);
+    const availH = Math.max(160, displaySize.height - pad);
+    const fitZoom = clampZoom(
+      Math.min(1.25, Math.max(0.28, Math.min(availW / bbox.width, availH / bbox.height)))
+    );
+    emit(
+      {
+        cx: Math.round(bbox.x + bbox.width / 2),
+        cy: Math.round(bbox.y + bbox.height / 2),
+        zoom: fitZoom,
+      },
+      true
+    );
+  }, [displaySize.height, displaySize.width, elements]);
+
+  const handleResetZoom100 = useCallback(() => {
+    const emit = onViewportChangeRef.current;
+    if (!emit) return;
+    const vp = viewportRef.current;
+    if (Math.abs(vp.zoom - 1) < 0.03) {
+      handleFitAllInfinite();
+    } else {
+      emit({ ...vp, zoom: 1 }, true);
+    }
+  }, [handleFitAllInfinite]);
 
   const handleDragOverCanvas = (e: React.DragEvent<HTMLDivElement>) => {
     if (readOnly) return;
@@ -622,6 +977,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       const imgEl = await createImageElementFromBlob(imgFile, {
         centerX: dropPt.x,
         centerY: dropPt.y,
+        infiniteMode,
       });
       onAddElement(imgEl);
       onNotice?.('Gambar disisipkan — coret langsung di atasnya atau pilih untuk geser/ubah ukuran');
@@ -631,7 +987,65 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (readOnly) return;
+    // 2-Finger Touch Pinch-Zoom & Pan on Tablet / HP in Infinite Canvas
+    if (canPanZoom && e.pointerType === 'touch') {
+      activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activeTouchesRef.current.size === 2) {
+        // Cancel any in-progress 1-finger stroke/drag cleanly before pinching
+        isDrawingRef.current = false;
+        draftElementRef.current = null;
+        draggingObjectRef.current = null;
+        panStateRef.current = null;
+        clearHoldSnapTimer();
+        setLiveElement(null);
+        setDraggingId(null);
+        onEmitLiveStroke(null, true);
+
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        pinchStateRef.current = {
+          startDist: dist,
+          startMidX: (pts[0].x + pts[1].x) / 2,
+          startMidY: (pts[0].y + pts[1].y) / 2,
+          startViewport: { ...viewportRef.current },
+        };
+        setIsPanning(true);
+        return;
+      }
+    }
+
+    // Audience Viewer local pan in Infinite Canvas
+    if (readOnly) {
+      if (canPanZoom && (e.button === 0 || e.button === 1 || e.pointerType !== 'mouse')) {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        panStateRef.current = {
+          pointerId: e.pointerId,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startCx: viewportRef.current.cx,
+          startCy: viewportRef.current.cy,
+        };
+        setIsPanning(true);
+      }
+      return;
+    }
+
+    // Middle mouse button pan in Infinite Canvas (works in any tool!)
+    if (canPanZoom && e.button === 1 && e.pointerType === 'mouse') {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      panStateRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCx: viewportRef.current.cx,
+        startCy: viewportRef.current.cy,
+      };
+      setIsPanning(true);
+      return;
+    }
+
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     // Commit any active floating editors before starting a new interaction
@@ -641,21 +1055,72 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     if (stickyEditor) {
       commitStickyEditor();
     }
+    if (mindMapNodeEditor) {
+      commitMindMapNodeEditor();
+    }
 
     const pt = toVirtualCoords(e.clientX, e.clientY);
     const ctx = canvasRef.current?.getContext('2d') || null;
+    const hitTolerance = infiniteMode
+      ? Math.max(12, Math.round(18 / viewportRef.current.zoom))
+      : 18;
 
-    // SELECT / MOVE TOOL: grab and drag any object (stroke, shape, ellipse, text, sticky)
+    // Interactive Mind Map `<` / `>` Collapse/Expand Chevron Click (works in Select & Hand tools!)
+    if ((activeTool === 'select' || activeTool === 'hand') && !isSpacePanningRef.current) {
+      for (let i = elements.length - 1; i >= 0; i--) {
+        const el = elements[i];
+        if (el.type !== 'mindmap') continue;
+        const mmHit = hitTestMindMap(el, pt.x, pt.y, ctx);
+        if (mmHit?.kind === 'toggle') {
+          const nextRoot = toggleMindMapNodeCollapse(el.root, mmHit.nodeId);
+          onUpdateElement({ ...el, root: nextRoot });
+          return;
+        }
+      }
+    }
+
+    // HAND TOOL or SPACEBAR HOLD: Smooth Infinite Canvas Pan
+    if (canPanZoom && (activeTool === 'hand' || isSpacePanningRef.current)) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      panStateRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCx: viewportRef.current.cx,
+        startCy: viewportRef.current.cy,
+      };
+      setIsPanning(true);
+      return;
+    }
+
+    if (activeTool === 'hand') {
+      return;
+    }
+
+    // SELECT / MOVE TOOL: grab and drag any object (stroke, shape, ellipse, text, sticky, image, mindmap)
     if (activeTool === 'select') {
-      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, 18, undefined, true);
+      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, hitTolerance, undefined, true);
       if (!hitId) {
         setSelectedId(null);
+        setSelectedMindMapNodeId(null);
         return;
       }
       const found = elements.find((el) => el.id === hitId);
       if (!found) return;
 
       const wasAlreadySelected = selectedId === found.id;
+      let hitMindMapNodeId: string | undefined;
+      let sameMindMapNode = false;
+
+      if (found.type === 'mindmap') {
+        const mmHit = hitTestMindMap(found, pt.x, pt.y, ctx);
+        hitMindMapNodeId = mmHit?.nodeId || found.root.id;
+        sameMindMapNode = wasAlreadySelected && selectedMindMapNodeId === hitMindMapNodeId;
+        setSelectedMindMapNodeId(hitMindMapNodeId);
+      } else {
+        setSelectedMindMapNodeId(null);
+      }
+
       setSelectedId(found.id);
       e.currentTarget.setPointerCapture(e.pointerId);
       activePointerIdRef.current = e.pointerId;
@@ -666,7 +1131,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         moved: false,
         wasAlreadySelected,
         openEditorOnTap:
-          wasAlreadySelected && (found.type === 'text' || found.type === 'sticky'),
+          found.type === 'mindmap'
+            ? sameMindMapNode
+            : wasAlreadySelected && (found.type === 'text' || found.type === 'sticky'),
+        mindMapNodeId: hitMindMapNodeId,
       };
       return;
     }
@@ -695,8 +1163,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       setTextEditor({
         id: null,
-        x: Math.max(16, Math.min(pt.x, VIRTUAL_WIDTH - 240)),
-        y: Math.max(16, Math.min(pt.y, VIRTUAL_HEIGHT - 80)),
+        x: infiniteMode ? Math.round(pt.x) : Math.max(16, Math.min(pt.x, VIRTUAL_WIDTH - 240)),
+        y: infiniteMode ? Math.round(pt.y) : Math.max(16, Math.min(pt.y, VIRTUAL_HEIGHT - 80)),
         text: '',
         color,
         fontSize: TEXT_SIZES[fontSize].px,
@@ -726,14 +1194,18 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         }
       }
 
-      const sx = Math.max(
-        16,
-        Math.min(pt.x - DEFAULT_STICKY_WIDTH / 2, VIRTUAL_WIDTH - DEFAULT_STICKY_WIDTH - 16)
-      );
-      const sy = Math.max(
-        16,
-        Math.min(pt.y - DEFAULT_STICKY_HEIGHT / 2, VIRTUAL_HEIGHT - DEFAULT_STICKY_HEIGHT - 16)
-      );
+      const sx = infiniteMode
+        ? pt.x - DEFAULT_STICKY_WIDTH / 2
+        : Math.max(
+            16,
+            Math.min(pt.x - DEFAULT_STICKY_WIDTH / 2, VIRTUAL_WIDTH - DEFAULT_STICKY_WIDTH - 16)
+          );
+      const sy = infiniteMode
+        ? pt.y - DEFAULT_STICKY_HEIGHT / 2
+        : Math.max(
+            16,
+            Math.min(pt.y - DEFAULT_STICKY_HEIGHT / 2, VIRTUAL_HEIGHT - DEFAULT_STICKY_HEIGHT - 16)
+          );
       setStickyEditor({
         id: null,
         x: Math.round(sx),
@@ -753,7 +1225,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
     if (activeTool === 'eraser') {
       erasedInDragRef.current.clear();
-      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, 20);
+      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, hitTolerance + 2);
       if (hitId) {
         erasedInDragRef.current.add(hitId);
         onRemoveElement(hitId);
@@ -812,6 +1284,15 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       return;
     }
 
+    if (
+      activeTool !== 'line' &&
+      activeTool !== 'arrow' &&
+      activeTool !== 'rect' &&
+      activeTool !== 'ellipse'
+    ) {
+      return;
+    }
+
     // Vector Shapes: line, arrow, rect, ellipse
     const shape: ShapeElement = {
       id: createId('shp'),
@@ -830,15 +1311,56 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // 2-Finger Touch Pinch-Zoom & Pan in Infinite Canvas
+    if (canPanZoom && e.pointerType === 'touch' && activeTouchesRef.current.has(e.pointerId)) {
+      activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinchStateRef.current && activeTouchesRef.current.size >= 2) {
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        const pinch = pinchStateRef.current;
+        const nextZoom = clampZoom(pinch.startViewport.zoom * (dist / pinch.startDist));
+        const dxScreen = midX - pinch.startMidX;
+        const dyScreen = midY - pinch.startMidY;
+        const emit = onViewportChangeRef.current;
+        if (emit) {
+          emit({
+            cx: Math.round(pinch.startViewport.cx - dxScreen / nextZoom),
+            cy: Math.round(pinch.startViewport.cy - dyScreen / nextZoom),
+            zoom: nextZoom,
+          });
+        }
+        return;
+      }
+    }
+
+    // Active Canvas Pan (Hand Tool / Space+Drag / Middle Mouse / Viewer Pan)
+    if (panStateRef.current && panStateRef.current.pointerId === e.pointerId) {
+      const pan = panStateRef.current;
+      const zoom = viewportRef.current.zoom;
+      const dx = e.clientX - pan.startClientX;
+      const dy = e.clientY - pan.startClientY;
+      onViewportChangeRef.current?.({
+        cx: Math.round(pan.startCx - dx / zoom),
+        cy: Math.round(pan.startCy - dy / zoom),
+        zoom,
+      });
+      return;
+    }
+
     if (readOnly) return;
 
     const pt = toVirtualCoords(e.clientX, e.clientY);
     const ctx = canvasRef.current?.getContext('2d') || null;
+    const hitTolerance = infiniteMode
+      ? Math.max(12, Math.round(18 / viewportRef.current.zoom))
+      : 18;
 
     // Hover feedback for Eraser when not pressing
     if (!isDrawingRef.current && !draggingObjectRef.current) {
       if (activeTool === 'eraser') {
-        const hitId = findHitElementId(elements, pt.x, pt.y, ctx, 18);
+        const hitId = findHitElementId(elements, pt.x, pt.y, ctx, hitTolerance);
         setHoveredEraseId(hitId);
       } else if (hoveredEraseId) {
         setHoveredEraseId(null);
@@ -850,7 +1372,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       return;
     }
 
-    // Dragging an existing object (Select, Text, or Sticky tool)
+    // Dragging an existing object (Select, Text, Sticky, or MindMap)
     if (draggingObjectRef.current) {
       const drag = draggingObjectRef.current;
       const dx = pt.x - drag.startX;
@@ -860,7 +1382,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         setDraggingId(drag.original.id);
       }
       if (drag.moved) {
-        const movedObj = translateElement(drag.original, dx, dy, ctx);
+        const movedObj = translateElement(drag.original, dx, dy, ctx, infiniteMode);
         draftElementRef.current = movedObj;
         setLiveElement(movedObj);
         onEmitLiveStroke(movedObj);
@@ -869,7 +1391,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     }
 
     if (activeTool === 'eraser') {
-      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, 20);
+      const hitId = findHitElementId(elements, pt.x, pt.y, ctx, hitTolerance + 2);
       setHoveredEraseId(hitId);
       if (hitId && !erasedInDragRef.current.has(hitId)) {
         erasedInDragRef.current.add(hitId);
@@ -1029,8 +1551,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         const dx = x2 - draft.x1;
         const dy = y2 - draft.y1;
         const side = Math.max(Math.abs(dx), Math.abs(dy));
-        x2 = roundCoord(Math.max(0, Math.min(VIRTUAL_WIDTH, draft.x1 + Math.sign(dx || 1) * side)));
-        y2 = roundCoord(Math.max(0, Math.min(VIRTUAL_HEIGHT, draft.y1 + Math.sign(dy || 1) * side)));
+        const rawX2 = draft.x1 + Math.sign(dx || 1) * side;
+        const rawY2 = draft.y1 + Math.sign(dy || 1) * side;
+        x2 = infiniteMode ? roundCoord(rawX2) : roundCoord(Math.max(0, Math.min(VIRTUAL_WIDTH, rawX2)));
+        y2 = infiniteMode ? roundCoord(rawY2) : roundCoord(Math.max(0, Math.min(VIRTUAL_HEIGHT, rawY2)));
       }
 
       const updated: ShapeElement = {
@@ -1045,6 +1569,31 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   };
 
   const finishInteraction = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // Release touch tracking & pinch-zoom cleanly
+    if (e.pointerType === 'touch') {
+      activeTouchesRef.current.delete(e.pointerId);
+      if (pinchStateRef.current && activeTouchesRef.current.size < 2) {
+        pinchStateRef.current = null;
+        setIsPanning(false);
+        onViewportChangeRef.current?.({ ...viewportRef.current }, true);
+      }
+    }
+
+    // Finish active pan
+    if (panStateRef.current && panStateRef.current.pointerId === e.pointerId) {
+      panStateRef.current = null;
+      setIsPanning(false);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      onViewportChangeRef.current?.({ ...viewportRef.current }, true);
+      return;
+    }
+
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) {
       return;
     }
@@ -1071,7 +1620,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         onEmitLiveStroke(null, true);
         onUpdateElement(moved);
       } else if (drag.openEditorOnTap) {
-        openEditorForElement(drag.original);
+        openEditorForElement(drag.original, drag.mindMapNodeId);
       }
       return;
     }
@@ -1192,13 +1741,35 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     return elements.find((el) => el.id === selectedId) || null;
   }, [selectedId, activeTool, readOnly, draggingId, elements]);
 
+  const selectedMindMapNodeInfo = useMemo(() => {
+    if (!selectedElement || selectedElement.type !== 'mindmap') return null;
+    const ctx = canvasRef.current?.getContext('2d') || null;
+    const layout = computeMindMapLayout(selectedElement, ctx);
+    const targetNodeId = selectedMindMapNodeId || selectedElement.root.id;
+    const laidOut = layout.nodes.find((n) => n.nodeId === targetNodeId) || layout.nodes[0];
+    if (!laidOut) return null;
+    return {
+      element: selectedElement,
+      laidOut,
+      isRoot: laidOut.nodeId === selectedElement.root.id,
+    };
+  }, [selectedElement, selectedMindMapNodeId]);
+
   const selectedBounds = useMemo(() => {
     if (!selectedElement) return null;
+    if (selectedMindMapNodeInfo) {
+      const n = selectedMindMapNodeInfo.laidOut;
+      return { x: n.x, y: n.y, width: n.width, height: n.height };
+    }
     const ctx = canvasRef.current?.getContext('2d') || null;
     return getElementBounds(selectedElement, ctx);
-  }, [selectedElement]);
+  }, [selectedElement, selectedMindMapNodeInfo]);
 
-  const cursorClass = readOnly
+  const cursorClass = isPanning
+    ? 'cursor-grabbing'
+    : canPanZoom && (readOnly || activeTool === 'hand' || isSpacePanning)
+    ? 'cursor-grab'
+    : readOnly
     ? 'cursor-default'
     : activeTool === 'select'
     ? draggingId
@@ -1212,18 +1783,108 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
   const scaleX = displaySize.width / VIRTUAL_WIDTH;
   const scaleY = displaySize.height / VIRTUAL_HEIGHT;
+  const effectiveScale = infiniteMode ? viewport.zoom : Math.min(scaleX, scaleY);
 
-  // Position floating action toolbar cleanly above (or below if near top) of selected element
+  // Position floating action toolbar cleanly above (or below if near top) of selected element/node
   const selectionBarPos = useMemo(() => {
     if (!selectedBounds) return null;
-    const centerX = ((selectedBounds.x + selectedBounds.width / 2) / VIRTUAL_WIDTH) * 100;
-    const clampedX = Math.max(16, Math.min(84, centerX));
-    const placeBelow = selectedBounds.y < 76;
-    const topPct = placeBelow
-      ? Math.min(92, ((selectedBounds.y + selectedBounds.height + 16) / VIRTUAL_HEIGHT) * 100)
-      : Math.max(4, ((selectedBounds.y - 16) / VIRTUAL_HEIGHT) * 100);
-    return { left: `${clampedX}%`, top: `${topPct}%`, placeBelow };
-  }, [selectedBounds]);
+    const topCenter = worldToScreenPx(
+      selectedBounds.x + selectedBounds.width / 2,
+      selectedBounds.y
+    );
+    const bottomCenter = worldToScreenPx(
+      selectedBounds.x + selectedBounds.width / 2,
+      selectedBounds.y + selectedBounds.height
+    );
+    const clampedLeft = Math.max(
+      140,
+      Math.min(displaySize.width - 140, Math.round(topCenter.x))
+    );
+    const placeBelow = topCenter.y < 64;
+    const rawTop = placeBelow ? bottomCenter.y + 12 : topCenter.y - 12;
+    const clampedTop = Math.max(12, Math.min(displaySize.height - 54, Math.round(rawTop)));
+    return { left: `${clampedLeft}px`, top: `${clampedTop}px`, placeBelow };
+  }, [selectedBounds, worldToScreenPx, displaySize.width, displaySize.height]);
+
+  // Mind Map node action handlers
+  const handleAddMindMapChild = () => {
+    if (!selectedMindMapNodeInfo) return;
+    const { element, laidOut } = selectedMindMapNodeInfo;
+    const { root: nextRoot, newNodeId } = addMindMapChildNode(
+      element.root,
+      laidOut.nodeId,
+      'Subtopik Baru'
+    );
+    const updatedEl: MindMapElement = { ...element, root: nextRoot };
+    onUpdateElement(updatedEl);
+    setSelectedMindMapNodeId(newNodeId);
+    openMindMapNodeEditor(updatedEl, newNodeId);
+  };
+
+  const handleAddMindMapSibling = () => {
+    if (!selectedMindMapNodeInfo || selectedMindMapNodeInfo.isRoot) return;
+    const { element, laidOut } = selectedMindMapNodeInfo;
+    const { root: nextRoot, newNodeId } = addMindMapSiblingNode(
+      element.root,
+      laidOut.nodeId,
+      'Topik Baru'
+    );
+    if (!newNodeId) return;
+    const updatedEl: MindMapElement = { ...element, root: nextRoot };
+    onUpdateElement(updatedEl);
+    setSelectedMindMapNodeId(newNodeId);
+    openMindMapNodeEditor(updatedEl, newNodeId);
+  };
+
+  const handleToggleMindMapSelectedCollapse = () => {
+    if (!selectedMindMapNodeInfo) return;
+    const { element, laidOut } = selectedMindMapNodeInfo;
+    const nextRoot = toggleMindMapNodeCollapse(element.root, laidOut.nodeId);
+    onUpdateElement({ ...element, root: nextRoot });
+  };
+
+  const handleDeleteSelectedObjectOrNode = () => {
+    if (!selectedElement) return;
+    if (selectedMindMapNodeInfo && !selectedMindMapNodeInfo.isRoot) {
+      const { element, laidOut } = selectedMindMapNodeInfo;
+      const nextRoot = deleteMindMapNode(element.root, laidOut.nodeId);
+      if (nextRoot) {
+        onUpdateElement({ ...element, root: nextRoot });
+        setSelectedMindMapNodeId(laidOut.parentId || nextRoot.id);
+        return;
+      }
+    }
+    onRemoveElement(selectedElement.id);
+    setSelectedId(null);
+    setSelectedMindMapNodeId(null);
+  };
+
+  const textEditorScreenPos = useMemo(() => {
+    if (!textEditor) return null;
+    const pos = worldToScreenPx(textEditor.x, textEditor.y);
+    return {
+      left: Math.max(12, Math.min(displaySize.width - 230, Math.round(pos.x))),
+      top: Math.max(12, Math.min(displaySize.height - 120, Math.round(pos.y))),
+    };
+  }, [textEditor, worldToScreenPx, displaySize.width, displaySize.height]);
+
+  const stickyEditorScreenPos = useMemo(() => {
+    if (!stickyEditor) return null;
+    const pos = worldToScreenPx(stickyEditor.x, stickyEditor.y);
+    return {
+      left: Math.max(12, Math.min(displaySize.width - 230, Math.round(pos.x))),
+      top: Math.max(12, Math.min(displaySize.height - 170, Math.round(pos.y))),
+    };
+  }, [stickyEditor, worldToScreenPx, displaySize.width, displaySize.height]);
+
+  const mindMapEditorScreenPos = useMemo(() => {
+    if (!mindMapNodeEditor) return null;
+    const pos = worldToScreenPx(mindMapNodeEditor.wx, mindMapNodeEditor.wy);
+    return {
+      left: Math.max(12, Math.min(displaySize.width - 270, Math.round(pos.x))),
+      top: Math.max(12, Math.min(displaySize.height - 96, Math.round(pos.y))),
+    };
+  }, [mindMapNodeEditor, worldToScreenPx, displaySize.width, displaySize.height]);
 
   return (
     <div
@@ -1231,7 +1892,11 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       onDragOver={handleDragOverCanvas}
       onDragLeave={handleDragLeaveCanvas}
       onDrop={(e) => void handleDropOnCanvas(e)}
-      className="relative w-full aspect-[16/9] max-h-full rounded-xl overflow-hidden shadow-md border border-slate-300/80 bg-white select-none"
+      className={
+        infiniteMode
+          ? 'relative w-full h-full rounded-xl overflow-hidden shadow-md border border-slate-300/80 bg-white select-none'
+          : 'relative w-full aspect-[16/9] max-h-full rounded-xl overflow-hidden shadow-md border border-slate-300/80 bg-white select-none'
+      }
     >
       <canvas
         ref={canvasRef}
@@ -1254,8 +1919,53 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         </div>
       )}
 
-      {/* Contextual Floating Action Bar for Selected Object (Select/Move Mode) */}
-      {selectedElement && selectionBarPos && !textEditor && !stickyEditor && (
+      {/* NotebookLM-style Bottom-Right Zoom & Fit Floating Controls (Infinite Canvas) */}
+      {canPanZoom && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute bottom-3 right-3 z-20 flex flex-col items-center gap-1 rounded-2xl bg-slate-900/90 text-white p-1.5 shadow-xl border border-slate-700/80 backdrop-blur-md"
+        >
+          <button
+            type="button"
+            onClick={handleFitAllInfinite}
+            title="Fokus & muat semua materi ke layar"
+            aria-label="Fokus Semua Materi"
+            className="w-8 h-8 rounded-xl hover:bg-slate-800 inline-flex items-center justify-center text-teal-300 transition-colors cursor-pointer"
+          >
+            <Maximize className="w-4 h-4" />
+          </button>
+          <span className="w-5 h-px bg-slate-700/80" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => handleZoomByFactor(1.2)}
+            title="Perbesar kanvas (+)"
+            aria-label="Perbesar"
+            className="w-8 h-8 rounded-xl hover:bg-slate-800 inline-flex items-center justify-center text-slate-100 transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleResetZoom100}
+            title="Klik untuk reset zoom ke 100%"
+            className="px-1 py-0.5 rounded-md hover:bg-slate-800 text-[10px] font-mono font-bold text-slate-200 transition-colors cursor-pointer"
+          >
+            {Math.round(viewport.zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={() => handleZoomByFactor(1 / 1.2)}
+            title="Perkecil kanvas (-)"
+            aria-label="Perkecil"
+            className="w-8 h-8 rounded-xl hover:bg-slate-800 inline-flex items-center justify-center text-slate-100 transition-colors cursor-pointer"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Contextual Floating Action Bar for Selected Object / Mind Map Node (Select/Move Mode) */}
+      {selectedElement && selectionBarPos && !textEditor && !stickyEditor && !mindMapNodeEditor && (
         <div
           style={{
             left: selectionBarPos.left,
@@ -1265,7 +1975,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
               : 'translate(-50%, -100%)',
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute z-20 flex items-center gap-1 rounded-xl bg-slate-900/95 text-white px-2 py-1.5 shadow-xl border border-slate-700"
+          className="absolute z-20 flex items-center gap-1 rounded-xl bg-slate-900/95 text-white px-2 py-1.5 shadow-xl border border-slate-700 max-w-[94%]"
         >
           {(selectedElement.type === 'text' || selectedElement.type === 'sticky') && (
             <button
@@ -1277,6 +1987,74 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
               <Pencil className="w-3.5 h-3.5 text-teal-400" />
               <span>Edit</span>
             </button>
+          )}
+
+          {selectedMindMapNodeInfo && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  openMindMapNodeEditor(
+                    selectedMindMapNodeInfo.element,
+                    selectedMindMapNodeInfo.laidOut.nodeId
+                  )
+                }
+                title="Ubah judul node ini"
+                className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-teal-400" />
+                <span>Edit</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleAddMindMapChild}
+                title="Tambah sub-cabang baru dari node ini"
+                className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
+                <span>+ Cabang</span>
+              </button>
+
+              {!selectedMindMapNodeInfo.isRoot && (
+                <button
+                  type="button"
+                  onClick={handleAddMindMapSibling}
+                  title="Tambah node sejajar di bawah node ini"
+                  className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-sky-400" />
+                  <span className="hidden sm:inline">+ Saudara</span>
+                </button>
+              )}
+
+              {selectedMindMapNodeInfo.laidOut.hasChildren && (
+                <button
+                  type="button"
+                  onClick={handleToggleMindMapSelectedCollapse}
+                  title={
+                    selectedMindMapNodeInfo.laidOut.collapsed
+                      ? 'Buka sub-cabang node ini'
+                      : 'Lipat sub-cabang node ini'
+                  }
+                  className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {selectedMindMapNodeInfo.laidOut.collapsed ? (
+                    <>
+                      <ChevronRight className="w-3.5 h-3.5 text-teal-300" />
+                      <span className="hidden sm:inline">Buka</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronLeft className="w-3.5 h-3.5 text-amber-300" />
+                      <span className="hidden sm:inline">Lipat</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <span className="w-px h-4 bg-slate-700 mx-0.5" aria-hidden="true" />
+            </>
           )}
 
           {selectedElement.type === 'sticky' && (
@@ -1332,7 +2110,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
             type="button"
             onClick={handleDuplicateSelected}
             title="Duplikat objek"
-            className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+            className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Copy className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Duplikat</span>
@@ -1340,12 +2118,13 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              onRemoveElement(selectedElement.id);
-              setSelectedId(null);
-            }}
-            title="Hapus objek (Del)"
-            className="min-h-[34px] px-2 rounded-lg hover:bg-red-600/20 text-red-400 hover:text-red-300 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+            onClick={handleDeleteSelectedObjectOrNode}
+            title={
+              selectedMindMapNodeInfo && !selectedMindMapNodeInfo.isRoot
+                ? 'Hapus node ini (Del)'
+                : 'Hapus objek (Del)'
+            }
+            className="min-h-[34px] px-2 rounded-lg hover:bg-red-600/20 text-red-400 hover:text-red-300 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Hapus</span>
@@ -1353,12 +2132,64 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         </div>
       )}
 
-      {/* Floating Inline Text Editor anchored strictly to virtual 1280x720 coordinates */}
-      {textEditor && !readOnly && (
+      {/* Floating Inline Mind Map Node Editor */}
+      {mindMapNodeEditor && mindMapEditorScreenPos && !readOnly && (
         <div
           style={{
-            left: `${(textEditor.x / VIRTUAL_WIDTH) * 100}%`,
-            top: `${(textEditor.y / VIRTUAL_HEIGHT) * 100}%`,
+            left: `${mindMapEditorScreenPos.left}px`,
+            top: `${mindMapEditorScreenPos.top}px`,
+            width: `${Math.min(280, Math.max(200, Math.round(mindMapNodeEditor.width * effectiveScale)))}px`,
+          }}
+          className="absolute z-30"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="rounded-xl border-2 border-teal-500 bg-slate-900 text-white shadow-2xl p-2 flex items-center gap-1.5">
+            <input
+              ref={mindMapInputRef}
+              type="text"
+              value={mindMapNodeEditor.text}
+              maxLength={140}
+              onChange={(e) =>
+                setMindMapNodeEditor((prev) => (prev ? { ...prev, text: e.target.value } : null))
+              }
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitMindMapNodeEditor();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setMindMapNodeEditor(null);
+                }
+              }}
+              placeholder="Tulis judul node..."
+              className="flex-1 min-w-0 bg-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white outline-none focus:ring-2 focus:ring-teal-400"
+            />
+            <button
+              type="button"
+              onClick={commitMindMapNodeEditor}
+              title="Simpan (Enter)"
+              className="w-8 h-8 rounded-lg bg-teal-600 hover:bg-teal-500 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <Check className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMindMapNodeEditor(null)}
+              title="Batal (Esc)"
+              className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 inline-flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Inline Text Editor */}
+      {textEditor && textEditorScreenPos && !readOnly && (
+        <div
+          style={{
+            left: `${textEditorScreenPos.left}px`,
+            top: `${textEditorScreenPos.top}px`,
           }}
           className="absolute z-20 min-w-[200px] max-w-[80%]"
           onPointerDown={(e) => e.stopPropagation()}
@@ -1385,7 +2216,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
                   background === 'chalkboard' && textEditor.color === '#F8FAFC'
                     ? '#0F172A'
                     : textEditor.color,
-                fontSize: `${Math.max(16, Math.round(textEditor.fontSize * Math.min(scaleX, scaleY)))}px`,
+                fontSize: `${Math.max(16, Math.round(textEditor.fontSize * effectiveScale))}px`,
                 lineHeight: 1.25,
               }}
               className="w-full min-w-[180px] resize bg-transparent font-display font-semibold outline-none placeholder:text-slate-400"
@@ -1431,13 +2262,13 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         </div>
       )}
 
-      {/* Floating Inline Sticky Note Editor anchored strictly to virtual 1280x720 coordinates */}
-      {stickyEditor && !readOnly && (
+      {/* Floating Inline Sticky Note Editor */}
+      {stickyEditor && stickyEditorScreenPos && !readOnly && (
         <div
           style={{
-            left: `${(stickyEditor.x / VIRTUAL_WIDTH) * 100}%`,
-            top: `${(stickyEditor.y / VIRTUAL_HEIGHT) * 100}%`,
-            width: `${Math.max(210, Math.round(stickyEditor.width * scaleX))}px`,
+            left: `${stickyEditorScreenPos.left}px`,
+            top: `${stickyEditorScreenPos.top}px`,
+            width: `${Math.max(210, Math.round(stickyEditor.width * effectiveScale))}px`,
           }}
           className="absolute z-20 max-w-[88%]"
           onPointerDown={(e) => e.stopPropagation()}

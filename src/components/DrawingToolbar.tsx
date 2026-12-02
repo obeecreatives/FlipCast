@@ -5,11 +5,13 @@ import {
   Crosshair,
   Eraser,
   Grid3X3,
+  Hand,
   Highlighter,
   ImagePlus,
   LayoutTemplate,
   Minus,
   MousePointer2,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   PenTool,
@@ -24,6 +26,7 @@ import {
   Type,
 } from 'lucide-react';
 import {
+  BoardMode,
   COLOR_PALETTE,
   FontSizeKey,
   PAPER_BACKGROUNDS,
@@ -52,9 +55,11 @@ interface DrawingToolbarProps {
   onToggleSmoothWriting: () => void;
   shapeSnap: boolean;
   onToggleShapeSnap: () => void;
+  boardMode?: BoardMode;
   onClearPage: () => void;
   onOpenTemplates: () => void;
   onInsertImageClick: () => void;
+  onOpenMindMap?: () => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
   compact?: boolean;
@@ -67,8 +72,10 @@ const TOOLS: {
   id: ToolType;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
+  infiniteOnly?: boolean;
 }[] = [
-  { id: 'select', label: 'Pilih & Geser', icon: MousePointer2 },
+  { id: 'select', label: 'Pilih & Geser Objek', icon: MousePointer2 },
+  { id: 'hand', label: 'Geser Kanvas (H / Spasi)', icon: Hand, infiniteOnly: true },
   { id: 'laser', label: 'Laser Pointer Sementara (L)', icon: Crosshair },
   { id: 'pen', label: 'Spidol', icon: PenTool },
   { id: 'highlighter', label: 'Stabilo', icon: Highlighter },
@@ -105,9 +112,11 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
   onToggleSmoothWriting,
   shapeSnap,
   onToggleShapeSnap,
+  boardMode = 'flipchart',
   onClearPage,
   onOpenTemplates,
   onInsertImageClick,
+  onOpenMindMap,
   collapsed,
   onToggleCollapse,
   floatingMode = false,
@@ -115,6 +124,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
   onTogglePin,
 }) => {
   const [confirmClear, setConfirmClear] = useState(false);
+
+  const visibleTools = TOOLS.filter((t) => !t.infiniteOnly || boardMode === 'infinite');
 
   const handlePaperSwitch = (bg: PaperBackground) => {
     onSelectBackground(bg);
@@ -125,7 +136,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
     }
   };
 
-  const activeToolMeta = TOOLS.find((t) => t.id === activeTool) || TOOLS[1];
+  const activeToolMeta = TOOLS.find((t) => t.id === activeTool) || TOOLS[2];
   const ActiveToolIcon = activeToolMeta.icon;
   const activeSwatchColor = activeTool === 'sticky' ? stickyColor : color;
 
@@ -226,16 +237,17 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
 
       {/* Scrollable Vertical Rail (Fits without scrolling on Desktop/Tablet, scrolls cleanly on short Phone Landscape) */}
       <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-1.5 space-y-2">
-        {/* 12 Tools & Media Actions in Balanced 2-Column Grid (6x2) */}
+        {/* Balanced 2-Column Tool Grid (6x2 in Flipchart, 7x2 with Hand & Mind Map in Kanvas Bebas) */}
         <div
           className="grid grid-cols-2 gap-1"
           role="toolbar"
           aria-label="Alat Tulis"
         >
-          {TOOLS.map((tool) => {
+          {visibleTools.map((tool) => {
             const Icon = tool.icon;
             const isActive = activeTool === tool.id;
             const isLaser = tool.id === 'laser';
+            const isHand = tool.id === 'hand';
             return (
               <button
                 key={tool.id}
@@ -247,6 +259,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
                   isActive
                     ? isLaser
                       ? 'bg-red-600 text-white shadow-xs'
+                      : isHand
+                      ? 'bg-teal-600 text-white shadow-xs'
                       : 'bg-slate-900 text-white shadow-xs'
                     : isLaser
                     ? 'text-red-600 hover:bg-red-50'
@@ -266,6 +280,17 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
           >
             <ImagePlus className="w-4 h-4 shrink-0" />
           </button>
+          {boardMode === 'infinite' && onOpenMindMap && (
+            <button
+              type="button"
+              onClick={onOpenMindMap}
+              title="Buat Peta Konsep Interaktif (Mind Map ala NotebookLM)"
+              aria-label="Buat Peta Konsep"
+              className="min-h-[40px] w-full rounded-xl flex items-center justify-center text-indigo-700 hover:bg-indigo-50 transition-all active:scale-95"
+            >
+              <Network className="w-4 h-4 shrink-0" />
+            </button>
+          )}
         </div>
 
         <div className="h-px bg-slate-200/80 mx-1" aria-hidden="true" />
@@ -317,7 +342,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
                       if (
                         activeTool === 'eraser' ||
                         activeTool === 'select' ||
-                        activeTool === 'laser'
+                        activeTool === 'laser' ||
+                        activeTool === 'hand'
                       ) {
                         onSelectTool('pen');
                       }
@@ -344,13 +370,17 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = React.memo(({
         <div className="h-px bg-slate-200/80 mx-1" aria-hidden="true" />
 
         {/* Contextual Size / Mode Indicator */}
-        {activeTool === 'laser' ? (
+        {activeTool === 'hand' ? (
+          <div className="px-1.5 py-1.5 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-800 text-[10px] font-semibold text-center leading-tight">
+            Geser bebas · Cubit/Ctrl+Scroll zoom
+          </div>
+        ) : activeTool === 'laser' ? (
           <div className="px-1.5 py-1.5 rounded-xl bg-red-50 border border-red-200/80 text-red-700 text-[10px] font-semibold text-center leading-tight">
             Laser merah memudar otomatis
           </div>
         ) : activeTool === 'select' ? (
           <div className="px-1.5 py-1.5 rounded-xl bg-teal-50 text-teal-800 text-[10px] font-semibold text-center leading-tight">
-            Ketuk & geser objek / gambar
+            Ketuk &amp; geser objek / mind map
           </div>
         ) : activeTool === 'sticky' ? (
           <div className="px-1.5 py-1.5 rounded-xl bg-amber-50 text-amber-900 text-[10px] font-semibold text-center leading-tight">

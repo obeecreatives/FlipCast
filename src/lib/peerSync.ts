@@ -1,5 +1,5 @@
 import Peer, { DataConnection } from 'peerjs';
-import { CanvasElement, FlipchartPage } from '../types/whiteboard';
+import { CanvasElement, FlipchartPage, InfiniteViewport } from '../types/whiteboard';
 
 export type P2PConnectionState =
   | 'idle'
@@ -15,6 +15,7 @@ export interface RoomSyncSnapshot {
   title: string;
   activePageId: string;
   pages: FlipchartPage[];
+  infiniteViewport?: InfiniteViewport;
   updatedAtMs: number;
 }
 
@@ -66,6 +67,12 @@ type PeerPacket =
       };
     }
   | {
+      type: 'viewport';
+      senderId: string;
+      roomId: string;
+      payload: InfiniteViewport;
+    }
+  | {
       type: 'ping' | 'pong';
       senderId: string;
       roomId: string;
@@ -101,6 +108,7 @@ export interface RoomPeerBridgeOptions {
     senderId: string
   ) => void;
   onReceiveLiveStroke: (pageId: string, element: CanvasElement | null, senderId: string) => void;
+  onReceiveViewport?: (viewport: InfiniteViewport, senderId: string) => void;
 }
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -595,6 +603,22 @@ export class RoomPeerBridge {
       if (this.effectiveRole === 'host') {
         this.relayToOthers(packet as PeerPacket, sourceConnKey);
       }
+      return;
+    }
+
+    if (
+      packet.type === 'viewport' &&
+      packet.payload &&
+      typeof packet.payload === 'object' &&
+      typeof packet.payload.cx === 'number' &&
+      typeof packet.payload.cy === 'number' &&
+      typeof packet.payload.zoom === 'number' &&
+      packet.senderId
+    ) {
+      this.opts.onReceiveViewport?.(packet.payload, packet.senderId);
+      if (this.effectiveRole === 'host') {
+        this.relayToOthers(packet as PeerPacket, sourceConnKey);
+      }
     }
   }
 
@@ -755,6 +779,17 @@ export class RoomPeerBridge {
       senderId: this.opts.deviceId,
       roomId: this.opts.roomId,
       payload: { pageId, element },
+    };
+    return this.sendRaw(packet);
+  }
+
+  public sendViewport(viewport: InfiniteViewport): boolean {
+    if (this.destroyed) return false;
+    const packet: PeerPacket = {
+      type: 'viewport',
+      senderId: this.opts.deviceId,
+      roomId: this.opts.roomId,
+      payload: viewport,
     };
     return this.sendRaw(packet);
   }

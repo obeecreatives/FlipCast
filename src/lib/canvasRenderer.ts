@@ -10,6 +10,11 @@ import {
   VIRTUAL_HEIGHT,
   VIRTUAL_WIDTH,
 } from '../types/whiteboard';
+import {
+  computeMindMapLayout,
+  drawMindMapElement,
+  hitTestMindMap,
+} from './mindMap';
 import { roundCoord } from './strokeSmoothing';
 
 export interface LaserTrailPoint {
@@ -213,6 +218,108 @@ export function drawPaperBackground(
     ctx.strokeStyle = 'rgba(239, 68, 68, 0.28)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+export interface WorldRect {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Renders seamless infinite paper background across any visible world rectangle.
+ */
+export function drawInfinitePaperBackground(
+  ctx: CanvasRenderingContext2D,
+  background: PaperBackground,
+  rect: WorldRect
+) {
+  const { minX, minY, maxX, maxY } = rect;
+  const width = maxX - minX;
+  const height = maxY - minY;
+
+  ctx.save();
+
+  if (background === 'chalkboard') {
+    // Rich dark slate/charcoal inspired by NotebookLM & dark chalkboards
+    ctx.fillStyle = '#1C2220';
+    ctx.fillRect(minX, minY, width, height);
+
+    // Subtle dark dot matrix for spatial orientation while panning
+    const step = 48;
+    const startX = Math.floor(minX / step) * step;
+    const startY = Math.floor(minY / step) * step;
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.11)';
+    for (let x = startX; x <= maxX; x += step) {
+      for (let y = startY; y <= maxY; y += step) {
+        ctx.fillRect(x - 0.9, y - 0.9, 1.8, 1.8);
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(minX, minY, width, height);
+
+  if (background === 'grid') {
+    const step = 32;
+    const startX = Math.floor(minX / step) * step;
+    const startY = Math.floor(minY / step) * step;
+    ctx.beginPath();
+    for (let x = startX; x <= maxX; x += step) {
+      ctx.moveTo(x + 0.5, minY);
+      ctx.lineTo(x + 0.5, maxY);
+    }
+    for (let y = startY; y <= maxY; y += step) {
+      ctx.moveTo(minX, y + 0.5);
+      ctx.lineTo(maxX, y + 0.5);
+    }
+    ctx.strokeStyle = '#E2E8F0';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const major = step * 4;
+    const startMajorX = Math.floor(minX / major) * major;
+    const startMajorY = Math.floor(minY / major) * major;
+    ctx.beginPath();
+    for (let x = startMajorX; x <= maxX; x += major) {
+      ctx.moveTo(x + 0.5, minY);
+      ctx.lineTo(x + 0.5, maxY);
+    }
+    for (let y = startMajorY; y <= maxY; y += major) {
+      ctx.moveTo(minX, y + 0.5);
+      ctx.lineTo(maxX, y + 0.5);
+    }
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  } else if (background === 'lined') {
+    const rowStep = 44;
+    const startY = Math.floor(minY / rowStep) * rowStep;
+    ctx.beginPath();
+    for (let y = startY; y <= maxY; y += rowStep) {
+      ctx.moveTo(minX, y + 0.5);
+      ctx.lineTo(maxX, y + 0.5);
+    }
+    ctx.strokeStyle = '#DBEAFE';
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+  } else {
+    // Soft subtle architectural dot grid on white infinite canvas so panning feels grounded
+    const step = 48;
+    const startX = Math.floor(minX / step) * step;
+    const startY = Math.floor(minY / step) * step;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.24)';
+    for (let x = startX; x <= maxX; x += step) {
+      for (let y = startY; y <= maxY; y += step) {
+        ctx.fillRect(x - 0.9, y - 0.9, 1.8, 1.8);
+      }
+    }
   }
 
   ctx.restore();
@@ -660,6 +767,9 @@ export function getElementBounds(
   if (el.type === 'sticky' || el.type === 'image') {
     return { x: el.x, y: el.y, width: el.width, height: el.height };
   }
+  if (el.type === 'mindmap') {
+    return computeMindMapLayout(el, ctx).bounds;
+  }
   if (el.type === 'text') {
     if (ctx) return measureTextElementBox(ctx, el);
     return {
@@ -725,25 +835,58 @@ export function getElementBounds(
   return { x: 0, y: 0, width: 20, height: 20 };
 }
 
+export function computeElementsBoundingBox(
+  elements: CanvasElement[],
+  ctx: CanvasRenderingContext2D | null
+): ElementBounds | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const el of elements) {
+    if (el.type === 'laser') continue;
+    const b = getElementBounds(el, ctx);
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.width);
+    maxY = Math.max(maxY, b.y + b.height);
+  }
+
+  if (!Number.isFinite(minX)) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(40, maxX - minX),
+    height: Math.max(40, maxY - minY),
+  };
+}
+
 export function translateElement(
   el: CanvasElement,
   dx: number,
   dy: number,
-  ctx: CanvasRenderingContext2D | null
+  ctx: CanvasRenderingContext2D | null,
+  infiniteMode = false
 ): CanvasElement {
-  const bounds = getElementBounds(el, ctx);
-  // Clamp translation so object always remains reachable within the 1280x720 board
-  const minDx = 8 - bounds.x;
-  const maxDx = VIRTUAL_WIDTH - 8 - (bounds.x + bounds.width);
-  const minDy = 8 - bounds.y;
-  const maxDy = VIRTUAL_HEIGHT - 8 - (bounds.y + bounds.height);
+  let clampedDx = Math.round(dx);
+  let clampedDy = Math.round(dy);
 
-  const clampedDx = Math.round(
-    minDx <= maxDx ? Math.max(minDx, Math.min(maxDx, dx)) : dx
-  );
-  const clampedDy = Math.round(
-    minDy <= maxDy ? Math.max(minDy, Math.min(maxDy, dy)) : dy
-  );
+  if (!infiniteMode) {
+    const bounds = getElementBounds(el, ctx);
+    // Clamp translation so object always remains reachable within the 1280x720 board
+    const minDx = 8 - bounds.x;
+    const maxDx = VIRTUAL_WIDTH - 8 - (bounds.x + bounds.width);
+    const minDy = 8 - bounds.y;
+    const maxDy = VIRTUAL_HEIGHT - 8 - (bounds.y + bounds.height);
+
+    clampedDx = Math.round(
+      minDx <= maxDx ? Math.max(minDx, Math.min(maxDx, dx)) : dx
+    );
+    clampedDy = Math.round(
+      minDy <= maxDy ? Math.max(minDy, Math.min(maxDy, dy)) : dy
+    );
+  }
 
   if (el.type === 'pen' || el.type === 'highlighter') {
     const nextPts = new Array<number>(el.points.length);
@@ -753,7 +896,7 @@ export function translateElement(
     }
     return { ...el, points: nextPts };
   }
-  if (el.type === 'text' || el.type === 'sticky' || el.type === 'image') {
+  if (el.type === 'text' || el.type === 'sticky' || el.type === 'image' || el.type === 'mindmap') {
     return {
       ...el,
       x: Math.round(el.x + clampedDx),
@@ -822,13 +965,16 @@ function drawSingleElement(
   el: CanvasElement,
   background: PaperBackground,
   isHighlighted: boolean,
-  showTextFrames: boolean
+  showTextFrames: boolean,
+  selectedMindMapNodeId?: string | null
 ) {
   if (el.type === 'laser') {
     return;
   }
   if (el.type === 'image') {
     drawImageElement(ctx, el, isHighlighted);
+  } else if (el.type === 'mindmap') {
+    drawMindMapElement(ctx, el, background, isHighlighted, selectedMindMapNodeId);
   } else if (el.type === 'pen' || el.type === 'highlighter') {
     drawStroke(ctx, el, background, isHighlighted);
   } else if (el.type === 'text') {
@@ -859,11 +1005,17 @@ export function renderBoardCanvas(
     hoveredEraseId?: string | null;
     editingTextId?: string | null;
     selectedElementId?: string | null;
+    selectedMindMapNodeId?: string | null;
     hiddenElementId?: string | null;
     showTextFrames?: boolean;
+    infiniteWorldRect?: WorldRect | null;
   }
 ) {
-  drawPaperBackground(ctx, background);
+  if (options?.infiniteWorldRect) {
+    drawInfinitePaperBackground(ctx, background, options.infiniteWorldRect);
+  } else {
+    drawPaperBackground(ctx, background);
+  }
 
   let selectedElementForOverlay: CanvasElement | null = null;
 
@@ -886,9 +1038,36 @@ export function renderBoardCanvas(
     }
   }
 
-  // Pass 2: Draw all ink strokes, vector shapes, text, and sticky notes cleanly on top of images
+  // Pass 1.5: Draw Mind Maps beneath freehand ink so teachers can also circle/annotate over mind maps
   for (const el of elements) {
-    if (el.type === 'image' || el.type === 'laser') continue;
+    if (el.type !== 'mindmap') continue;
+    if (options?.hiddenElementId && el.id === options.hiddenElementId) continue;
+    const isHighlighted = options?.hoveredEraseId === el.id;
+    const selNodeId =
+      options?.selectedElementId === el.id ? options.selectedMindMapNodeId : null;
+    drawMindMapElement(ctx, el, background, isHighlighted, selNodeId);
+    if (
+      options?.selectedElementId &&
+      el.id === options.selectedElementId &&
+      !options.selectedMindMapNodeId
+    ) {
+      selectedElementForOverlay = el;
+    }
+  }
+
+  if (options?.liveElement && options.liveElement.type === 'mindmap') {
+    drawMindMapElement(
+      ctx,
+      options.liveElement,
+      background,
+      false,
+      options?.selectedElementId === options.liveElement.id ? options.selectedMindMapNodeId : null
+    );
+  }
+
+  // Pass 2: Draw all ink strokes, vector shapes, text, and sticky notes cleanly on top
+  for (const el of elements) {
+    if (el.type === 'image' || el.type === 'laser' || el.type === 'mindmap') continue;
     if (options?.editingTextId && el.id === options.editingTextId) continue;
     if (options?.hiddenElementId && el.id === options.hiddenElementId) continue;
     const isHighlighted = options?.hoveredEraseId === el.id;
@@ -905,7 +1084,8 @@ export function renderBoardCanvas(
   if (
     options?.liveElement &&
     options.liveElement.type !== 'image' &&
-    options.liveElement.type !== 'laser'
+    options.liveElement.type !== 'laser' &&
+    options.liveElement.type !== 'mindmap'
   ) {
     drawSingleElement(ctx, options.liveElement, background, false, false);
     if (options?.selectedElementId && options.liveElement.id === options.selectedElementId) {
@@ -949,7 +1129,11 @@ export function findHitElementId(
     const el = elements[i];
     if (onlyType && el.type !== onlyType) continue;
 
-    if (el.type === 'sticky' || el.type === 'image') {
+    if (el.type === 'mindmap') {
+      if (hitTestMindMap(el, vx, vy, ctx)) {
+        return el.id;
+      }
+    } else if (el.type === 'sticky' || el.type === 'image') {
       if (
         vx >= el.x - 6 &&
         vx <= el.x + el.width + 6 &&

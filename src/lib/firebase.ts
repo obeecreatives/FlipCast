@@ -192,11 +192,55 @@ export function sanitizeElementsForFirestore(elements: CanvasElement[]): Record<
         opacity: Number(el.opacity.toFixed(2)),
         x: Math.round(el.x),
         y: Math.round(el.y),
-        width: Math.max(40, Math.min(1280, Math.round(el.width))),
-        height: Math.max(40, Math.min(720, Math.round(el.height))),
+        width: Math.max(40, Math.min(2000, Math.round(el.width))),
+        height: Math.max(40, Math.min(2000, Math.round(el.height))),
         naturalWidth: Math.max(1, Math.round(el.naturalWidth)),
         naturalHeight: Math.max(1, Math.round(el.naturalHeight)),
         src: el.src.length <= 240_000 ? el.src : '',
+      };
+    }
+    if (el.type === 'mindmap') {
+      let remainingNodes = 80;
+      const sanitizeNode = (
+        node: { id: string; text: string; collapsed?: boolean; children?: unknown[] },
+        depth: number
+      ): Record<string, unknown> => {
+        remainingNodes -= 1;
+        const out: Record<string, unknown> = {
+          id: String(node.id || 'mn').slice(0, 48),
+          text: String(node.text || 'Topik').slice(0, 140),
+        };
+        if (node.collapsed) {
+          out.collapsed = true;
+        }
+        if (Array.isArray(node.children) && node.children.length > 0 && depth < 6 && remainingNodes > 0) {
+          const cleanChildren: Record<string, unknown>[] = [];
+          for (const ch of node.children) {
+            if (remainingNodes <= 0) break;
+            if (ch && typeof ch === 'object') {
+              cleanChildren.push(
+                sanitizeNode(
+                  ch as { id: string; text: string; collapsed?: boolean; children?: unknown[] },
+                  depth + 1
+                )
+              );
+            }
+          }
+          if (cleanChildren.length > 0) {
+            out.children = cleanChildren;
+          }
+        }
+        return out;
+      };
+      return {
+        id: el.id.slice(0, 64),
+        type: 'mindmap',
+        color: el.color.slice(0, 16),
+        size: Math.round(el.size),
+        opacity: Number(el.opacity.toFixed(2)),
+        x: Math.round(el.x),
+        y: Math.round(el.y),
+        root: sanitizeNode(el.root, 0),
       };
     }
     if (el.type === 'laser') {

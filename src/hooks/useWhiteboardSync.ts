@@ -29,11 +29,15 @@ import {
 } from '../lib/firebase';
 import { P2PConnectionState, RoomPeerBridge } from '../lib/peerSync';
 import {
+  BoardMode,
   BUILTIN_TEMPLATES,
   CanvasElement,
   createId,
+  DEFAULT_INFINITE_VIEWPORT,
   FlipchartPage,
   generateRoomCode,
+  INFINITE_PAGE_ID,
+  InfiniteViewport,
   MAX_ELEMENTS_PER_PAGE,
   MAX_PAGES,
   MAX_TEMPLATE_BLOCKS,
@@ -65,12 +69,13 @@ interface PersistedRoomLocal {
   title: string;
   activePageId: string;
   pages: FlipchartPage[];
+  infiniteViewport?: InfiniteViewport;
   updatedAtMs: number;
 }
 
 interface BroadcastPacket {
   senderId: string;
-  type: 'state' | 'liveStroke';
+  type: 'state' | 'liveStroke' | 'viewport';
   roomId: string;
   payload: unknown;
 }
@@ -111,6 +116,13 @@ function loadLocalRoom(roomId: string): PersistedRoomLocal {
           title: parsed.title || 'obeecreatives — Sesi Papan Tulis',
           activePageId: parsed.activePageId || parsed.pages[0].pageId,
           pages: parsed.pages,
+          infiniteViewport:
+            parsed.infiniteViewport &&
+            typeof parsed.infiniteViewport.cx === 'number' &&
+            typeof parsed.infiniteViewport.cy === 'number' &&
+            typeof parsed.infiniteViewport.zoom === 'number'
+              ? parsed.infiniteViewport
+              : DEFAULT_INFINITE_VIEWPORT,
           updatedAtMs: parsed.updatedAtMs || Date.now(),
         };
         localRoomMemoryCache.set(roomId, { raw, data: normalized });
@@ -238,6 +250,9 @@ export function useWhiteboardSync() {
   const [roomTitle, setRoomTitle] = useState<string>(initialRoomData.title);
   const [pages, setPages] = useState<FlipchartPage[]>(initialRoomData.pages);
   const [activePageId, setActivePageId] = useState<string>(initialRoomData.activePageId);
+  const [infiniteViewport, setInfiniteViewport] = useState<InfiniteViewport>(
+    initialRoomData.infiniteViewport || DEFAULT_INFINITE_VIEWPORT
+  );
 
   // Tablet Live Broadcast toggle (ON = syncs immediately to Projector, OFF = local draft)
   const [isLiveBroadcast, setIsLiveBroadcast] = useState<boolean>(true);
@@ -287,12 +302,23 @@ export function useWhiteboardSync() {
   userRef.current = user;
   const roomTitleRef = useRef(roomTitle);
   roomTitleRef.current = roomTitle;
+  const infiniteViewportRef = useRef<InfiniteViewport>(infiniteViewport);
+  infiniteViewportRef.current = infiniteViewport;
+  const lastFlipchartPageIdRef = useRef<string>(
+    initialRoomData.activePageId !== INFINITE_PAGE_ID
+      ? initialRoomData.activePageId
+      : initialRoomData.pages.find((p) => p.pageId !== INFINITE_PAGE_ID)?.pageId || 'lembar-1'
+  );
+  if (activePageId !== INFINITE_PAGE_ID) {
+    lastFlipchartPageIdRef.current = activePageId;
+  }
 
   const anonAttemptedRef = useRef<boolean>(false);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const peerBridgeRef = useRef<RoomPeerBridge | null>(null);
   const lastLiveStrokePushRef = useRef<number>(0);
   const lastPeerLiveStrokePushRef = useRef<number>(0);
+  const lastViewportBroadcastRef = useRef<number>(0);
 
   // True revision & anti-clobber reconnect guards (prevents stale host-sync from wiping newer Tablet strokes)
   const boardRevisionAtRef = useRef<number>(
@@ -409,6 +435,7 @@ export function useWhiteboardSync() {
         title: overrides?.title ?? roomTitleRef.current,
         activePageId: nextActiveId,
         pages: nextPages,
+        infiniteViewport: overrides?.infiniteViewport ?? infiniteViewportRef.current,
         updatedAtMs: revisionTs,
       };
       try {
@@ -440,12 +467,22 @@ export function useWhiteboardSync() {
           setPages(incoming.pages);
           setActivePageId(incoming.activePageId);
           setRoomTitle(incoming.title);
+          if (incoming.infiniteViewport) {
+            infiniteViewportRef.current = incoming.infiniteViewport;
+            setInfiniteViewport(incoming.infiniteViewport);
+          }
           setRemoteLiveElement(null);
         }
       } else if (msg.type === 'liveStroke') {
         const live = msg.payload as { pageId: string; element: CanvasElement | null };
         setRemoteLivePageId(live.pageId);
         setRemoteLiveElement(live.element);
+      } else if (msg.type === 'viewport') {
+        const vp = msg.payload as InfiniteViewport;
+        if (vp && typeof vp.cx === 'number' && typeof vp.cy === 'number' && typeof vp.zoom === 'number') {
+          infiniteViewportRef.current = vp;
+          setInfiniteViewport(vp);
+        }
       }
     };
 
@@ -488,6 +525,7 @@ export function useWhiteboardSync() {
         title: roomTitleRef.current,
         activePageId: activePageIdRef.current,
         pages: pagesRef.current,
+        infiniteViewport: infiniteViewportRef.current,
         updatedAtMs: boardRevisionAtRef.current,
       }),
       onStateChange: (nextState, count, detail) => {
@@ -511,6 +549,10 @@ export function useWhiteboardSync() {
           activePageIdRef.current = nextActiveId;
           roomTitleRef.current = nextTitle;
           boardRevisionAtRef.current = incomingTs;
+          if (incoming.infiniteViewport) {
+            infiniteViewportRef.current = incoming.infiniteViewport;
+            setInfiniteViewport(incoming.infiniteViewport);
+          }
           setPages(incoming.pages);
           setActivePageId(nextActiveId);
           setRoomTitle(nextTitle);
@@ -591,6 +633,10 @@ export function useWhiteboardSync() {
         activePageIdRef.current = nextActiveId;
         roomTitleRef.current = nextTitle;
         boardRevisionAtRef.current = Math.max(boardRevisionAtRef.current, incomingTs);
+        if (incoming.infiniteViewport) {
+          infiniteViewportRef.current = incoming.infiniteViewport;
+          setInfiniteViewport(incoming.infiniteViewport);
+        }
         setPages(incoming.pages);
         setActivePageId(nextActiveId);
         setRoomTitle(nextTitle);
@@ -668,6 +714,17 @@ export function useWhiteboardSync() {
           type: 'liveStroke',
           roomId,
           payload: { pageId, element },
+        } satisfies BroadcastPacket);
+      },
+      onReceiveViewport: (vp) => {
+        if (viewMode === 'tablet' && !isLiveBroadcastRef.current) return;
+        infiniteViewportRef.current = vp;
+        setInfiniteViewport(vp);
+        channelRef.current?.postMessage({
+          senderId: boardDeviceIdRef.current,
+          type: 'viewport',
+          roomId,
+          payload: vp,
         } satisfies BroadcastPacket);
       },
     });
@@ -996,6 +1053,41 @@ export function useWhiteboardSync() {
     return pages.find((p) => p.pageId === activePageId) || pages[0];
   }, [pages, activePageId]);
 
+  const boardMode: BoardMode = activePageId === INFINITE_PAGE_ID ? 'infinite' : 'flipchart';
+
+  const flipchartPages = useMemo(() => {
+    const onlyFlip = pages.filter((p) => p.pageId !== INFINITE_PAGE_ID);
+    return onlyFlip.length > 0 ? onlyFlip : pages;
+  }, [pages]);
+
+  const updateInfiniteViewport = useCallback(
+    (nextVp: InfiniteViewport, forceSync = false) => {
+      const normalized: InfiniteViewport = {
+        cx: Math.round(nextVp.cx * 10) / 10,
+        cy: Math.round(nextVp.cy * 10) / 10,
+        zoom: Math.max(0.25, Math.min(3, Math.round(nextVp.zoom * 1000) / 1000)),
+      };
+      infiniteViewportRef.current = normalized;
+      setInfiniteViewport(normalized);
+
+      if (viewMode === 'viewer') return;
+      if (viewMode === 'tablet' && !isLiveBroadcastRef.current) return;
+
+      const now = Date.now();
+      if (forceSync || now - lastViewportBroadcastRef.current >= 32) {
+        lastViewportBroadcastRef.current = now;
+        channelRef.current?.postMessage({
+          senderId: boardDeviceIdRef.current,
+          type: 'viewport',
+          roomId,
+          payload: normalized,
+        } satisfies BroadcastPacket);
+        peerBridgeRef.current?.sendViewport(normalized);
+      }
+    },
+    [roomId, viewMode]
+  );
+
   const canPushCloud = useCallback(() => {
     if (viewMode === 'viewer') return false;
     if (!userRef.current) return false;
@@ -1314,10 +1406,111 @@ export function useWhiteboardSync() {
     [broadcastLocalState, canPushCloud, roomId, saveToLocal]
   );
 
+  const switchBoardMode = useCallback(
+    async (targetMode: BoardMode) => {
+      if (viewMode === 'viewer') return;
+
+      if (targetMode === 'flipchart') {
+        const existingFlip =
+          pagesRef.current.find((p) => p.pageId === lastFlipchartPageIdRef.current) ||
+          pagesRef.current.find((p) => p.pageId !== INFINITE_PAGE_ID);
+        if (existingFlip) {
+          await selectPage(existingFlip.pageId);
+          return;
+        }
+        // Fallback: create Lembar 1 if somehow absent
+        const firstPage = createInitialPage(0);
+        const nextPages = [firstPage, ...pagesRef.current];
+        hasLocalEditsSinceJoinRef.current = true;
+        pagesRef.current = nextPages;
+        activePageIdRef.current = firstPage.pageId;
+        boardRevisionAtRef.current = Math.max(boardRevisionAtRef.current + 1, Date.now());
+        setPages(nextPages);
+        setActivePageId(firstPage.pageId);
+        const snapshot = saveToLocal(nextPages, firstPage.pageId, {
+          updatedAtMs: boardRevisionAtRef.current,
+        });
+        broadcastLocalState(snapshot);
+        return;
+      }
+
+      // Switching to Infinite Canvas ('kanvas-bebas')
+      if (activePageIdRef.current !== INFINITE_PAGE_ID) {
+        lastFlipchartPageIdRef.current = activePageIdRef.current;
+      }
+      const existingInf = pagesRef.current.find((p) => p.pageId === INFINITE_PAGE_ID);
+      if (existingInf) {
+        await selectPage(INFINITE_PAGE_ID);
+        return;
+      }
+
+      const infPage: FlipchartPage = {
+        pageId: INFINITE_PAGE_ID,
+        name: 'Kanvas Bebas',
+        background: 'white',
+        order: pagesRef.current.length,
+        elements: [],
+        updatedAtMs: Date.now(),
+      };
+      const nextPages = [...pagesRef.current, infPage];
+      const nextOrder = nextPages.map((p) => p.pageId);
+
+      hasLocalEditsSinceJoinRef.current = true;
+      pagesRef.current = nextPages;
+      activePageIdRef.current = INFINITE_PAGE_ID;
+      boardRevisionAtRef.current = Math.max(boardRevisionAtRef.current + 1, Date.now());
+      setPages(nextPages);
+      setActivePageId(INFINITE_PAGE_ID);
+      setRemoteLiveElement(null);
+      const snapshot = saveToLocal(nextPages, INFINITE_PAGE_ID, {
+        updatedAtMs: boardRevisionAtRef.current,
+      });
+      broadcastLocalState(snapshot);
+
+      if (canPushCloud() && userRef.current) {
+        try {
+          const batch = writeBatch(db);
+          const ownerId = roomOwnerIdRef.current || userRef.current.uid;
+          batch.set(doc(db, 'rooms', roomId, 'pages', infPage.pageId), {
+            pageId: infPage.pageId,
+            roomId,
+            ownerId,
+            name: infPage.name,
+            background: infPage.background,
+            order: infPage.order,
+            elements: [],
+            sourceDeviceId: boardDeviceIdRef.current,
+            updatedBy: userRef.current.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'rooms', roomId), {
+            activePageId: infPage.pageId,
+            pageOrder: nextOrder,
+            sourceDeviceId: boardDeviceIdRef.current,
+            updatedBy: userRef.current.uid,
+            updatedAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          if (!isQuotaError(error)) {
+            handleFirestoreError(
+              error,
+              OperationType.WRITE,
+              `rooms/${roomId}/pages/${infPage.pageId}`
+            );
+          }
+        }
+      }
+    },
+    [broadcastLocalState, canPushCloud, roomId, saveToLocal, selectPage, viewMode]
+  );
+
   const addPage = useCallback(async () => {
     if (pagesRef.current.length >= MAX_PAGES) return;
-    const nextIdx = pagesRef.current.length;
-    const newPage = createInitialPage(nextIdx);
+    const flipCount = pagesRef.current.filter((p) => p.pageId !== INFINITE_PAGE_ID).length;
+    const newPage = createInitialPage(flipCount);
+    newPage.order = pagesRef.current.length;
     const nextPages = [...pagesRef.current, newPage];
     const nextOrder = nextPages.map((p) => p.pageId);
 
@@ -1395,12 +1588,16 @@ export function useWhiteboardSync() {
 
   const deletePage = useCallback(
     async (pageId: string) => {
-      if (pagesRef.current.length <= 1) return;
+      if (pageId === INFINITE_PAGE_ID) return;
+      const flipOnly = pagesRef.current.filter((p) => p.pageId !== INFINITE_PAGE_ID);
+      if (flipOnly.length <= 1) return;
       const filtered = pagesRef.current
         .filter((p) => p.pageId !== pageId)
         .map((p, i) => ({ ...p, order: i }));
+      const nextFlipFallback =
+        filtered.find((p) => p.pageId !== INFINITE_PAGE_ID)?.pageId || filtered[0].pageId;
       const nextActiveId =
-        activePageIdRef.current === pageId ? filtered[0].pageId : activePageIdRef.current;
+        activePageIdRef.current === pageId ? nextFlipFallback : activePageIdRef.current;
 
       hasLocalEditsSinceJoinRef.current = true;
       pagesRef.current = filtered;
@@ -1802,12 +1999,17 @@ export function useWhiteboardSync() {
   return {
     viewMode,
     setViewMode,
+    boardMode,
+    switchBoardMode,
+    infiniteViewport,
+    updateInfiniteViewport,
     roomId,
     roomTitle,
     updateRoomTitle,
     switchRoom,
     createNewRoom,
     pages,
+    flipchartPages,
     activePage,
     activePageId,
     selectPage,

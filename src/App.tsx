@@ -7,10 +7,13 @@ import {
   Edit3,
   Eye,
   FileText,
+  Infinity as InfinityIcon,
+  Layers,
   Maximize2,
   Minimize2,
   Monitor,
   MonitorUp,
+  Network,
   PanelTopClose,
   PanelTopOpen,
   QrCode,
@@ -26,6 +29,7 @@ import { ConnectModal } from './components/ConnectModal';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { FlipchartBar } from './components/FlipchartBar';
 import { FullscreenFloatingDock } from './components/FullscreenFloatingDock';
+import { MindMapModal } from './components/MindMapModal';
 import { OfflineIndicator, PWAInstallModal } from './components/PWAWidgets';
 import { TemplateDrawer } from './components/TemplateDrawer';
 import { WhiteboardCanvas } from './components/WhiteboardCanvas';
@@ -33,7 +37,16 @@ import { usePWAInstall } from './hooks/usePWAInstall';
 import { useWhiteboardSync } from './hooks/useWhiteboardSync';
 import { exportAllPagesAsPDF, exportPageAsPNG } from './lib/exportUtils';
 import { createImageElementFromBlob } from './lib/imageUtils';
-import { FontSizeKey, STICKY_COLORS, StrokeSizeKey, ToolType } from './types/whiteboard';
+import { createMindMapElement } from './lib/mindMap';
+import {
+  DEFAULT_INFINITE_VIEWPORT,
+  FontSizeKey,
+  InfiniteViewport,
+  MindMapNode,
+  STICKY_COLORS,
+  StrokeSizeKey,
+  ToolType,
+} from './types/whiteboard';
 
 const SMOOTH_WRITING_STORAGE_KEY = 'flipcast_smooth_writing_v1';
 const SHAPE_SNAP_STORAGE_KEY = 'flipchart_shape_snap_v1';
@@ -92,6 +105,7 @@ export default function App() {
 
   const [isConnectOpen, setIsConnectOpen] = useState(false);
   const [isTemplatesOpen, setIsTemplatesOpen] = useState(false);
+  const [isMindMapModalOpen, setIsMindMapModalOpen] = useState(false);
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false);
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -113,6 +127,10 @@ export default function App() {
   const [extendControlsVisible, setExtendControlsVisible] = useState(false);
   const [viewerFollowPresenter, setViewerFollowPresenter] = useState(true);
   const [viewerManualPageId, setViewerManualPageId] = useState<string | null>(null);
+  const [viewerFollowCamera, setViewerFollowCamera] = useState(true);
+  const [viewerLocalViewport, setViewerLocalViewport] = useState<InfiniteViewport>(
+    DEFAULT_INFINITE_VIEWPORT
+  );
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [viewport, setViewport] = useState(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -278,7 +296,14 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, [wb.viewMode, unlockOrientationSafe]);
 
-  // Global keyboard shortcuts (F = Fullscreen, L = Laser Pointer, Ctrl+Z = Undo, Ctrl+Y = Redo)
+  // Reset Hand tool back to Pen automatically when switching from Kanvas Bebas back to Flipchart
+  useEffect(() => {
+    if (wb.boardMode === 'flipchart' && activeTool === 'hand') {
+      setActiveTool('pen');
+    }
+  }, [wb.boardMode, activeTool]);
+
+  // Global keyboard shortcuts (F = Fullscreen, L = Laser, H = Hand Pan, Ctrl+Z = Undo, Ctrl+Y = Redo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -301,6 +326,20 @@ export default function App() {
         if (wb.viewMode === 'tablet' || wb.laptopCanEdit) {
           e.preventDefault();
           setActiveTool((prev) => (prev === 'laser' ? 'pen' : 'laser'));
+        }
+        return;
+      }
+
+      if (
+        (e.key === 'h' || e.key === 'H') &&
+        wb.boardMode === 'infinite' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (wb.viewMode === 'tablet' || wb.laptopCanEdit) {
+          e.preventDefault();
+          setActiveTool((prev) => (prev === 'hand' ? 'pen' : 'hand'));
         }
         return;
       }
@@ -332,12 +371,38 @@ export default function App() {
   const handleInsertImageBlob = useCallback(
     async (blob: Blob) => {
       try {
-        const imgEl = await createImageElementFromBlob(blob);
+        const isInfinite = wb.boardMode === 'infinite';
+        const imgEl = await createImageElementFromBlob(
+          blob,
+          isInfinite
+            ? {
+                centerX: wb.infiniteViewport.cx,
+                centerY: wb.infiniteViewport.cy,
+                infiniteMode: true,
+              }
+            : undefined
+        );
         wb.addElement(imgEl);
         showToast('Gambar disisipkan — coret langsung di atasnya atau pilih untuk geser/ubah ukuran');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Gagal menyisipkan gambar');
       }
+    },
+    [wb, showToast]
+  );
+
+  const handleCreateMindMap = useCallback(
+    (root: MindMapNode) => {
+      const isInfinite = wb.boardMode === 'infinite';
+      const anchorX = isInfinite ? wb.infiniteViewport.cx - 340 : 80;
+      const anchorY = isInfinite ? wb.infiniteViewport.cy : 360;
+      const mm = createMindMapElement(root, anchorX, anchorY);
+      wb.addElement(mm);
+      setActiveTool('select');
+      setIsMindMapModalOpen(false);
+      showToast(
+        'Peta Konsep ditambahkan — klik tombol < / > untuk buka-tutup cabang atau klik node untuk ubah'
+      );
     },
     [wb, showToast]
   );
@@ -577,17 +642,28 @@ export default function App() {
   const handleExportPNG = async () => {
     if (!wb.activePage) return;
     await exportPageAsPNG(wb.activePage, wb.roomId);
-    showToast(`Halaman "${wb.activePage.name}" diunduh sebagai PNG`);
+    showToast(
+      wb.boardMode === 'infinite'
+        ? 'Kanvas Bebas diunduh sebagai PNG'
+        : `Halaman "${wb.activePage.name}" diunduh sebagai PNG`
+    );
   };
 
   const handleExportPDF = async () => {
-    if (wb.pages.length === 0) return;
-    await exportAllPagesAsPDF(wb.pages, wb.roomTitle, wb.roomId);
-    showToast(`Flipchart (${wb.pages.length} lembar) diekspor ke PDF`);
+    if (wb.boardMode === 'infinite') {
+      if (!wb.activePage) return;
+      await exportAllPagesAsPDF([wb.activePage], `${wb.roomTitle} — Kanvas Bebas`, wb.roomId);
+      showToast('Kanvas Bebas diekspor ke PDF');
+      return;
+    }
+    if (wb.flipchartPages.length === 0) return;
+    await exportAllPagesAsPDF(wb.flipchartPages, wb.roomTitle, wb.roomId);
+    showToast(`Flipchart (${wb.flipchartPages.length} lembar) diekspor ke PDF`);
   };
 
   // --- VIEW 1: EXTEND PROJECTOR WINDOW (?view=extend) ---
   if (wb.viewMode === 'extend') {
+    const isExtendInfinite = wb.boardMode === 'infinite';
     return (
       <div
         ref={rootRef}
@@ -613,14 +689,8 @@ export default function App() {
         }}
         className="h-[100dvh] w-screen bg-slate-950 flex items-center justify-center p-2 sm:p-4 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pb-[max(0.5rem,env(safe-area-inset-bottom))] relative overflow-hidden"
       >
-        <div className="w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
-          <div
-            className="flex items-center justify-center"
-            style={{
-              width: 'min(100cqw, calc(100cqh * 16 / 9))',
-              height: 'min(100cqh, calc(100cqw * 9 / 16))',
-            }}
-          >
+        {isExtendInfinite ? (
+          <div className="w-full h-full min-h-0 flex items-center justify-center">
             <WhiteboardCanvas
               background={wb.activePage?.background || 'white'}
               elements={wb.activePage?.elements || []}
@@ -630,13 +700,40 @@ export default function App() {
               strokeSize={strokeSize}
               fontSize={fontSize}
               readOnly={true}
+              infiniteMode={true}
+              viewport={wb.infiniteViewport}
               onAddElement={() => {}}
               onUpdateElement={() => {}}
               onRemoveElement={() => {}}
               onEmitLiveStroke={() => {}}
             />
           </div>
-        </div>
+        ) : (
+          <div className="w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
+            <div
+              className="flex items-center justify-center"
+              style={{
+                width: 'min(100cqw, calc(100cqh * 16 / 9))',
+                height: 'min(100cqh, calc(100cqw * 9 / 16))',
+              }}
+            >
+              <WhiteboardCanvas
+                background={wb.activePage?.background || 'white'}
+                elements={wb.activePage?.elements || []}
+                remoteLiveElement={wb.remoteLiveElement}
+                activeTool="pen"
+                color={color}
+                strokeSize={strokeSize}
+                fontSize={fontSize}
+                readOnly={true}
+                onAddElement={() => {}}
+                onUpdateElement={() => {}}
+                onRemoveElement={() => {}}
+                onEmitLiveStroke={() => {}}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Auto-hide Floating Controls: 100% hidden until cursor hovers top-right corner (or touch tap) */}
         <div
@@ -698,24 +795,27 @@ export default function App() {
 
   // --- VIEW 4: AUDIENCE READ-ONLY VIEWER (?view=viewer&room=OBEE-XXXX) ---
   if (wb.viewMode === 'viewer') {
-    const displayedPage =
-      viewerFollowPresenter || !viewerManualPageId
-        ? wb.activePage
-        : wb.pages.find((p) => p.pageId === viewerManualPageId) || wb.activePage;
+    const isViewerInfinite = wb.boardMode === 'infinite';
+    const viewerPages = wb.flipchartPages;
+    const displayedPage = isViewerInfinite
+      ? wb.activePage
+      : viewerFollowPresenter || !viewerManualPageId
+      ? wb.activePage
+      : viewerPages.find((p) => p.pageId === viewerManualPageId) || wb.activePage;
     const displayedIndex = Math.max(
       0,
-      wb.pages.findIndex((p) => p.pageId === displayedPage?.pageId)
+      viewerPages.findIndex((p) => p.pageId === displayedPage?.pageId)
     );
     const presenterIndex = Math.max(
       0,
-      wb.pages.findIndex((p) => p.pageId === wb.activePage?.pageId)
+      viewerPages.findIndex((p) => p.pageId === wb.activePage?.pageId)
     );
-    const isViewingPresenterPage = displayedPage?.pageId === wb.activePage?.pageId;
+    const isViewingPresenterPage = isViewerInfinite || displayedPage?.pageId === wb.activePage?.pageId;
 
     const stepViewerPage = (delta: number) => {
       const nextIdx = displayedIndex + delta;
-      if (nextIdx < 0 || nextIdx >= wb.pages.length) return;
-      const targetPage = wb.pages[nextIdx];
+      if (nextIdx < 0 || nextIdx >= viewerPages.length) return;
+      const targetPage = viewerPages[nextIdx];
       if (!targetPage) return;
       if (targetPage.pageId === wb.activePage?.pageId) {
         setViewerFollowPresenter(true);
@@ -766,50 +866,72 @@ export default function App() {
               </span>
             </div>
 
-            {/* Center: Local Page Stepper + Return to Presenter button */}
+            {/* Center: Local Page Stepper (Flipchart) OR Camera Sync Status (Kanvas Bebas) */}
             <div className="flex items-center gap-1.5 shrink-0">
-              <div className="inline-flex items-center bg-slate-100 border border-slate-200 rounded-xl p-0.5">
-                <button
-                  type="button"
-                  onClick={() => stepViewerPage(-1)}
-                  disabled={displayedIndex <= 0}
-                  title="Lihat lembar sebelumnya"
-                  aria-label="Lembar sebelumnya"
-                  className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <span className="px-2 text-xs font-semibold text-slate-800 whitespace-nowrap">
-                  {displayedPage?.name || `Lembar ${displayedIndex + 1}`}
-                  <span className="text-slate-400 font-normal"> / {wb.pages.length}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => stepViewerPage(1)}
-                  disabled={displayedIndex >= wb.pages.length - 1}
-                  title="Lihat lembar berikutnya"
-                  aria-label="Lembar berikutnya"
-                  className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              {!isViewingPresenterPage && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setViewerFollowPresenter(true);
-                    setViewerManualPageId(null);
-                  }}
-                  className="min-h-[36px] px-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Radio className="w-3.5 h-3.5 animate-pulse shrink-0" />
-                  <span className="hidden sm:inline">
-                    Ikuti Pemateri (Lembar {presenterIndex + 1})
+              {isViewerInfinite ? (
+                <>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                    <InfinityIcon className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                    <span>Kanvas Bebas</span>
                   </span>
-                  <span className="sm:hidden">Live</span>
-                </button>
+                  {!viewerFollowCamera && (
+                    <button
+                      type="button"
+                      onClick={() => setViewerFollowCamera(true)}
+                      className="min-h-[36px] px-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Radio className="w-3.5 h-3.5 animate-pulse shrink-0" />
+                      <span className="hidden sm:inline">Ikuti Kamera Pemateri</span>
+                      <span className="sm:hidden">Live</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="inline-flex items-center bg-slate-100 border border-slate-200 rounded-xl p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => stepViewerPage(-1)}
+                      disabled={displayedIndex <= 0}
+                      title="Lihat lembar sebelumnya"
+                      aria-label="Lembar sebelumnya"
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="px-2 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                      {displayedPage?.name || `Lembar ${displayedIndex + 1}`}
+                      <span className="text-slate-400 font-normal"> / {viewerPages.length}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stepViewerPage(1)}
+                      disabled={displayedIndex >= viewerPages.length - 1}
+                      title="Lihat lembar berikutnya"
+                      aria-label="Lembar berikutnya"
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {!isViewingPresenterPage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewerFollowPresenter(true);
+                        setViewerManualPageId(null);
+                      }}
+                      className="min-h-[36px] px-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Radio className="w-3.5 h-3.5 animate-pulse shrink-0" />
+                      <span className="hidden sm:inline">
+                        Ikuti Pemateri (Lembar {presenterIndex + 1})
+                      </span>
+                      <span className="sm:hidden">Live</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
@@ -818,7 +940,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleExportPDF()}
-                title="Unduh seluruh lembar materi sebagai PDF"
+                title="Unduh materi sebagai PDF"
                 className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <FileText className="w-4 h-4 text-teal-700 shrink-0" />
@@ -837,32 +959,58 @@ export default function App() {
           </header>
         )}
 
-        {/* Exact 16:9 Read-Only Stage */}
+        {/* Read-Only Stage (Full-bleed Infinite Canvas OR Exact 16:9 Flipchart) */}
         <main className="flex-1 min-h-0 w-full flex items-center justify-center p-2 sm:p-4 relative">
-          <div className="w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
-            <div
-              className="flex items-center justify-center"
-              style={{
-                width: 'min(100cqw, calc(100cqh * 16 / 9))',
-                height: 'min(100cqh, calc(100cqw * 9 / 16))',
-              }}
-            >
+          {isViewerInfinite ? (
+            <div className="w-full h-full min-h-0 flex items-center justify-center">
               <WhiteboardCanvas
                 background={displayedPage?.background || 'white'}
                 elements={displayedPage?.elements || []}
-                remoteLiveElement={isViewingPresenterPage ? wb.remoteLiveElement : null}
-                activeTool="pen"
+                remoteLiveElement={wb.remoteLiveElement}
+                activeTool="hand"
                 color={color}
                 strokeSize={strokeSize}
                 fontSize={fontSize}
                 readOnly={true}
+                infiniteMode={true}
+                allowLocalPanZoom={true}
+                viewport={viewerFollowCamera ? wb.infiniteViewport : viewerLocalViewport}
+                onViewportChange={(nextVp) => {
+                  setViewerFollowCamera(false);
+                  setViewerLocalViewport(nextVp);
+                }}
                 onAddElement={() => {}}
                 onUpdateElement={() => {}}
                 onRemoveElement={() => {}}
                 onEmitLiveStroke={() => {}}
               />
             </div>
-          </div>
+          ) : (
+            <div className="w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
+              <div
+                className="flex items-center justify-center"
+                style={{
+                  width: 'min(100cqw, calc(100cqh * 16 / 9))',
+                  height: 'min(100cqh, calc(100cqw * 9 / 16))',
+                }}
+              >
+                <WhiteboardCanvas
+                  background={displayedPage?.background || 'white'}
+                  elements={displayedPage?.elements || []}
+                  remoteLiveElement={isViewingPresenterPage ? wb.remoteLiveElement : null}
+                  activeTool="pen"
+                  color={color}
+                  strokeSize={strokeSize}
+                  fontSize={fontSize}
+                  readOnly={true}
+                  onAddElement={() => {}}
+                  onUpdateElement={() => {}}
+                  onRemoveElement={() => {}}
+                  onEmitLiveStroke={() => {}}
+                />
+              </div>
+            </div>
+          )}
 
           {isFullscreen && (
             <button
@@ -974,93 +1122,141 @@ export default function App() {
             </div>
           </div>
 
-          {/* Center Controls */}
-          {isTabletMode ? (
-            /* TABLET / HP REMOTE: Live Broadcast ON/OFF Quick Switch */
-            <div className="flex items-center gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
-              <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/80">
-                <button
-                  type="button"
-                  onClick={() => void wb.toggleLiveBroadcast(true)}
-                  className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg inline-flex items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                    wb.isLiveBroadcast
-                      ? 'bg-teal-600 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Radio className="w-3.5 h-3.5 shrink-0" />
-                  <span>Live: ON</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void wb.toggleLiveBroadcast(false)}
-                  className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    !wb.isLiveBroadcast
-                      ? 'bg-amber-500 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <span>Draft: OFF</span>
-                </button>
-              </div>
-
-              {!wb.isLiveBroadcast && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await wb.publishDraftNow();
-                    showToast('Coretan draft dikirim ke layar Proyektor');
-                  }}
-                  className="min-h-[42px] px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <Send className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Kirim ke Proyektor</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            /* LAPTOP / PROJECTOR: Mirror vs Edit Switch + Exports + Extend + Fullscreen */
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              {/* Laptop Mirror vs Direct Edit segmented switch */}
-              <div className="hidden md:flex items-center bg-slate-100 p-1 rounded-xl shrink-0">
-                <button
-                  type="button"
-                  onClick={() => wb.setLaptopCanEdit(false)}
-                  className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    !wb.laptopCanEdit
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Tampilkan coretan dari Tablet tanpa risiko tercoret mouse Laptop"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  Mirror Tablet
-                </button>
-                <button
-                  type="button"
-                  onClick={() => wb.setLaptopCanEdit(true)}
-                  className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    wb.laptopCanEdit
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Ikut menulis langsung di Laptop selain menerima dari Tablet"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  Edit di Laptop
-                </button>
-              </div>
-
-              {/* Export PNG & PDF */}
+          {/* Center Controls: Dual Canvas Mode Switcher (Flipchart | Kanvas Bebas) + Mode-Specific Controls */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {/* Dual Canvas Mode Segmented Switcher */}
+            <div
+              role="group"
+              aria-label="Pilih Mode Papan Tulis"
+              className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/80 shrink-0"
+            >
               <button
                 type="button"
-                onClick={handleExportPNG}
-                title="Unduh halaman aktif sebagai gambar PNG resolusi tinggi"
-                className="min-h-[42px] min-w-[42px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                onClick={() => void wb.switchBoardMode('flipchart')}
+                title="Mode Flipchart 16:9 per lembar (Lembar 1, 2, 3...)"
+                className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  wb.boardMode === 'flipchart'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                <Download className="w-4 h-4 shrink-0" />
-                <span className="hidden xl:inline">PNG</span>
+                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Flipchart</span>
               </button>
+              <button
+                type="button"
+                onClick={() => void wb.switchBoardMode('infinite')}
+                title="Mode Kanvas Bebas tak terbatas (geser, zoom & Peta Konsep ala NotebookLM)"
+                className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  wb.boardMode === 'infinite'
+                    ? 'bg-teal-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <InfinityIcon className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Kanvas Bebas</span>
+              </button>
+            </div>
+
+            {/* Quick "+ Peta Konsep" Button when in Infinite Canvas & Editable */}
+            {wb.boardMode === 'infinite' && !isCanvasReadOnly && (
+              <button
+                type="button"
+                onClick={() => setIsMindMapModalOpen(true)}
+                title="Buat Peta Konsep interaktif (Mind Map buka-tutup ala NotebookLM)"
+                className="min-h-[42px] px-2.5 rounded-xl border border-teal-200 bg-teal-50/80 hover:bg-teal-100 text-teal-800 text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Network className="w-4 h-4 shrink-0" />
+                <span className="hidden md:inline">+ Peta Konsep</span>
+              </button>
+            )}
+
+            {isTabletMode ? (
+              /* TABLET / HP REMOTE: Live Broadcast ON/OFF Quick Switch */
+              <>
+                <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/80 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void wb.toggleLiveBroadcast(true)}
+                    className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                      wb.isLiveBroadcast
+                        ? 'bg-teal-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Radio className="w-3.5 h-3.5 shrink-0" />
+                    <span>Live</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void wb.toggleLiveBroadcast(false)}
+                    className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      !wb.isLiveBroadcast
+                        ? 'bg-amber-500 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>Draft</span>
+                  </button>
+                </div>
+
+                {!wb.isLiveBroadcast && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await wb.publishDraftNow();
+                      showToast('Coretan draft dikirim ke layar Proyektor');
+                    }}
+                    className="min-h-[42px] px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Kirim ke Proyektor</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              /* LAPTOP / PROJECTOR: Mirror vs Edit Switch + Exports + Extend + Fullscreen */
+              <>
+                {/* Laptop Mirror vs Direct Edit segmented switch */}
+                <div className="hidden xl:flex items-center bg-slate-100 p-1 rounded-xl shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => wb.setLaptopCanEdit(false)}
+                    className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      !wb.laptopCanEdit
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Tampilkan coretan dari Tablet tanpa risiko tercoret mouse Laptop"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Mirror
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => wb.setLaptopCanEdit(true)}
+                    className={`min-h-[34px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      wb.laptopCanEdit
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Ikut menulis langsung di Laptop selain menerima dari Tablet"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
+                </div>
+
+                {/* Export PNG & PDF */}
+                <button
+                  type="button"
+                  onClick={handleExportPNG}
+                  title="Unduh papan aktif sebagai gambar PNG resolusi tinggi"
+                  className="min-h-[42px] min-w-[42px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span className="hidden 2xl:inline">PNG</span>
+                </button>
 
               <button
                 type="button"
@@ -1098,8 +1294,9 @@ export default function App() {
                 )}
                 <span className="hidden 2xl:inline">Proyektor (F)</span>
               </button>
-            </div>
-          )}
+              </>
+            )}
+          </div>
 
           {/* Right Action Zone: Icon-only Undo/Redo + Unified Dynamic Connect/Install Dropdown + Collapse Header */}
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1357,6 +1554,7 @@ export default function App() {
             <DrawingToolbar
               activeTool={activeTool}
               onSelectTool={setActiveTool}
+              boardMode={wb.boardMode}
               color={color}
               onSelectColor={setColor}
               stickyColor={stickyColor}
@@ -1374,6 +1572,7 @@ export default function App() {
               onClearPage={wb.clearActivePage}
               onOpenTemplates={() => setIsTemplatesOpen(true)}
               onInsertImageClick={() => imageFileInputRef.current?.click()}
+              onOpenMindMap={() => setIsMindMapModalOpen(true)}
               collapsed={sidebarCollapsed}
               onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
               compact={isTabletMode}
@@ -1421,6 +1620,7 @@ export default function App() {
                 <DrawingToolbar
                   activeTool={activeTool}
                   onSelectTool={setActiveTool}
+                  boardMode={wb.boardMode}
                   color={color}
                   onSelectColor={setColor}
                   stickyColor={stickyColor}
@@ -1438,6 +1638,7 @@ export default function App() {
                   onClearPage={wb.clearActivePage}
                   onOpenTemplates={() => setIsTemplatesOpen(true)}
                   onInsertImageClick={() => imageFileInputRef.current?.click()}
+                  onOpenMindMap={() => setIsMindMapModalOpen(true)}
                   collapsed={sidebarCollapsed}
                   onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
                   compact={isTabletMode}
@@ -1447,7 +1648,7 @@ export default function App() {
           )
         )}
 
-        {/* Center Stage Column: Optional Mirror Bar + Precision 16:9 Canvas */}
+        {/* Center Stage Column: Optional Mirror Bar + Precision 16:9 Flipchart OR Full-Bleed Kanvas Bebas */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center relative">
           {/* Subtle informational bar on Mirror mode */}
           {!chromeCollapsed && isCanvasReadOnly && (
@@ -1466,15 +1667,9 @@ export default function App() {
             </div>
           )}
 
-          {/* Mathematically exact 16:9 Container-Query Stage (auto-expands when header or sidebars collapse!) */}
-          <div className="flex-1 w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
-            <div
-              className="flex items-center justify-center"
-              style={{
-                width: 'min(100cqw, calc(100cqh * 16 / 9))',
-                height: 'min(100cqh, calc(100cqw * 9 / 16))',
-              }}
-            >
+          {wb.boardMode === 'infinite' ? (
+            /* Full-Bleed Infinite Canvas Stage (Kanvas Bebas) */
+            <div className="flex-1 w-full h-full min-h-0 flex items-center justify-center">
               <WhiteboardCanvas
                 background={wb.activePage?.background || 'white'}
                 elements={wb.activePage?.elements || []}
@@ -1487,6 +1682,9 @@ export default function App() {
                 smoothWriting={smoothWriting}
                 shapeSnap={shapeSnap}
                 readOnly={isCanvasReadOnly}
+                infiniteMode={true}
+                viewport={wb.infiniteViewport}
+                onViewportChange={wb.updateInfiniteViewport}
                 onAddElement={wb.addElement}
                 onUpdateElement={wb.updateElement}
                 onRemoveElement={wb.removeElementById}
@@ -1494,13 +1692,43 @@ export default function App() {
                 onNotice={showToast}
               />
             </div>
-          </div>
+          ) : (
+            /* Mathematically exact 16:9 Container-Query Stage (auto-expands when header or sidebars collapse!) */
+            <div className="flex-1 w-full h-full min-h-0 flex items-center justify-center [container-type:size]">
+              <div
+                className="flex items-center justify-center"
+                style={{
+                  width: 'min(100cqw, calc(100cqh * 16 / 9))',
+                  height: 'min(100cqh, calc(100cqw * 9 / 16))',
+                }}
+              >
+                <WhiteboardCanvas
+                  background={wb.activePage?.background || 'white'}
+                  elements={wb.activePage?.elements || []}
+                  remoteLiveElement={wb.remoteLiveElement}
+                  activeTool={activeTool}
+                  color={color}
+                  stickyColor={stickyColor}
+                  strokeSize={strokeSize}
+                  fontSize={fontSize}
+                  smoothWriting={smoothWriting}
+                  shapeSnap={shapeSnap}
+                  readOnly={isCanvasReadOnly}
+                  onAddElement={wb.addElement}
+                  onUpdateElement={wb.updateElement}
+                  onRemoveElement={wb.removeElementById}
+                  onEmitLiveStroke={wb.emitLiveStroke}
+                  onNotice={showToast}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Right Collapsible Mini-Sidebar for Flipchart Pages & Mode Switcher */}
-        {!chromeCollapsed && (
+        {/* Right Collapsible Mini-Sidebar for Flipchart Pages & Mode Switcher (Flipchart Mode Only) */}
+        {!chromeCollapsed && wb.boardMode === 'flipchart' && (
           <FlipchartBar
-            pages={wb.pages}
+            pages={wb.flipchartPages}
             activePageId={wb.activePageId}
             readOnly={isCanvasReadOnly}
             collapsed={rightSidebarCollapsed}
@@ -1539,6 +1767,7 @@ export default function App() {
                 <DrawingToolbar
                   activeTool={activeTool}
                   onSelectTool={setActiveTool}
+                  boardMode={wb.boardMode}
                   color={color}
                   onSelectColor={setColor}
                   stickyColor={stickyColor}
@@ -1556,6 +1785,7 @@ export default function App() {
                   onClearPage={wb.clearActivePage}
                   onOpenTemplates={() => setIsTemplatesOpen(true)}
                   onInsertImageClick={() => imageFileInputRef.current?.click()}
+                  onOpenMindMap={() => setIsMindMapModalOpen(true)}
                   collapsed={false}
                   onToggleCollapse={() => setLeftFloatOpen(false)}
                   compact={isTabletMode}
@@ -1573,7 +1803,7 @@ export default function App() {
               isFullscreen={isFullscreen}
               readOnly={isCanvasReadOnly}
               roomId={wb.roomId}
-              pages={wb.pages}
+              pages={wb.flipchartPages}
               activePageId={wb.activePageId}
               canUndo={wb.canUndo}
               canRedo={wb.canRedo}
@@ -1688,6 +1918,12 @@ export default function App() {
         onApply={(tpl, mode) => void wb.applyTemplateToActivePage(tpl, mode)}
         onSaveCurrentAsTemplate={wb.saveActivePageAsTemplate}
         onDeleteCustom={wb.deleteCustomTemplate}
+      />
+
+      <MindMapModal
+        isOpen={isMindMapModalOpen}
+        onClose={() => setIsMindMapModalOpen(false)}
+        onCreateMindMap={handleCreateMindMap}
       />
 
       {/* Hidden File Input for Toolbar "Sisipkan Gambar" Button */}

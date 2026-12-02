@@ -4,11 +4,29 @@ export const VIRTUAL_HEIGHT = 720;
 export const MAX_PAGES = 50;
 export const MAX_ELEMENTS_PER_PAGE = 400;
 export const MAX_TEMPLATE_BLOCKS = 20;
+export const INFINITE_PAGE_ID = 'kanvas-bebas';
+
+export type BoardMode = 'flipchart' | 'infinite';
+
+export interface InfiniteViewport {
+  /** World coordinate currently centered in the viewport */
+  cx: number;
+  cy: number;
+  /** Zoom scale factor (0.25 to 3.0) */
+  zoom: number;
+}
+
+export const DEFAULT_INFINITE_VIEWPORT: InfiniteViewport = {
+  cx: 640,
+  cy: 360,
+  zoom: 1,
+};
 
 export type ViewMode = 'projector' | 'extend' | 'tablet' | 'viewer';
 
 export type ToolType =
   | 'select'
+  | 'hand'
   | 'laser'
   | 'pen'
   | 'highlighter'
@@ -139,13 +157,29 @@ export interface LaserElement extends BaseElement {
   updatedAtMs?: number;
 }
 
+export interface MindMapNode {
+  id: string;
+  text: string;
+  collapsed?: boolean;
+  children?: MindMapNode[];
+}
+
+export interface MindMapElement extends BaseElement {
+  type: 'mindmap';
+  /** Anchor position (root node left-center X, Y) in world coordinates */
+  x: number;
+  y: number;
+  root: MindMapNode;
+}
+
 export type CanvasElement =
   | StrokeElement
   | ShapeElement
   | TextElement
   | StickyNoteElement
   | ImageElement
-  | LaserElement;
+  | LaserElement
+  | MindMapElement;
 
 export interface FlipchartPage {
   pageId: string;
