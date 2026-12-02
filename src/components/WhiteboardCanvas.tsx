@@ -34,7 +34,10 @@ import {
   computeMindMapLayout,
   deleteMindMapNode,
   findMindMapNode,
+  hasMindMapCustomOffsets,
   hitTestMindMap,
+  offsetMindMapNode,
+  resetMindMapOffsets,
   toggleMindMapNodeCollapse,
   updateMindMapNodeText,
 } from '../lib/mindMap';
@@ -1382,7 +1385,26 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         setDraggingId(drag.original.id);
       }
       if (drag.moved) {
-        const movedObj = translateElement(drag.original, dx, dy, ctx, infiniteMode);
+        let movedObj: CanvasElement;
+        if (
+          drag.original.type === 'mindmap' &&
+          drag.mindMapNodeId &&
+          drag.mindMapNodeId !== drag.original.root.id
+        ) {
+          // Dragging any branch/leaf card moves that card/branch dynamically while parent & siblings stay put
+          // (Hold Alt while dragging a branch card to move ONLY that single card without its children)
+          const nextRoot = offsetMindMapNode(
+            drag.original.root,
+            drag.mindMapNodeId,
+            dx,
+            dy,
+            e.altKey
+          );
+          movedObj = { ...drag.original, root: nextRoot };
+        } else {
+          // Dragging Root node (or any other element) moves the whole object
+          movedObj = translateElement(drag.original, dx, dy, ctx, infiniteMode);
+        }
         draftElementRef.current = movedObj;
         setLiveElement(movedObj);
         onEmitLiveStroke(movedObj);
@@ -1752,6 +1774,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       element: selectedElement,
       laidOut,
       isRoot: laidOut.nodeId === selectedElement.root.id,
+      hasCustomOffsets: hasMindMapCustomOffsets(selectedElement.root),
     };
   }, [selectedElement, selectedMindMapNodeId]);
 
@@ -2050,6 +2073,24 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
                       <span className="hidden sm:inline">Lipat</span>
                     </>
                   )}
+                </button>
+              )}
+
+              {selectedMindMapNodeInfo.hasCustomOffsets && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { element } = selectedMindMapNodeInfo;
+                    onUpdateElement({
+                      ...element,
+                      root: resetMindMapOffsets(element.root),
+                    });
+                  }}
+                  title="Kembalikan susunan semua kartu ke posisi rapi otomatis"
+                  className="min-h-[34px] px-2 rounded-lg hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-teal-300" />
+                  <span className="hidden sm:inline">Rapikan</span>
                 </button>
               )}
 

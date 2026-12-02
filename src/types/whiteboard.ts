@@ -161,6 +161,9 @@ export interface MindMapNode {
   id: string;
   text: string;
   collapsed?: boolean;
+  /** Optional manual drag offset (px) relative to auto-layout position */
+  offsetX?: number;
+  offsetY?: number;
   children?: MindMapNode[];
 }
 

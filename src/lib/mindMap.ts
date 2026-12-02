@@ -23,6 +23,10 @@ export interface LaidOutMindMapNode {
 export interface MindMapEdge {
   fromX: number;
   fromY: number;
+  cp1X: number;
+  cp1Y: number;
+  cp2X: number;
+  cp2Y: number;
   toX: number;
   toY: number;
   depth: number;
@@ -189,11 +193,29 @@ export function computeMindMapLayout(
   // Keep root center pinned to (el.x, el.y) so expanding branches flows cleanly above & below root
   const rootTopY = el.y - measured.subtreeHeight / 2;
 
-  const place = (tree: MeasuredTree, x: number, bandTopY: number) => {
-    const nodeY = bandTopY + (tree.subtreeHeight - tree.height) / 2;
+  const place = (
+    tree: MeasuredTree,
+    baseX: number,
+    bandTopY: number,
+    accDx: number,
+    accDy: number
+  ): { x: number; y: number; width: number; height: number } => {
+    const ownDx =
+      typeof tree.node.offsetX === 'number' && Number.isFinite(tree.node.offsetX)
+        ? tree.node.offsetX
+        : 0;
+    const ownDy =
+      typeof tree.node.offsetY === 'number' && Number.isFinite(tree.node.offsetY)
+        ? tree.node.offsetY
+        : 0;
+    const totalDx = accDx + ownDx;
+    const totalDy = accDy + ownDy;
+
+    const nodeX = baseX + totalDx;
+    const nodeY = bandTopY + (tree.subtreeHeight - tree.height) / 2 + totalDy;
     const toggleCenter = tree.hasChildren
       ? {
-          x: x + tree.width + TOGGLE_GAP,
+          x: nodeX + tree.width + TOGGLE_GAP,
           y: nodeY + tree.height / 2,
         }
       : null;
@@ -203,7 +225,7 @@ export function computeMindMapLayout(
       nodeId: tree.node.id,
       parentId: tree.parentId,
       depth: tree.depth,
-      x,
+      x: nodeX,
       y: nodeY,
       width: tree.width,
       height: tree.height,
@@ -221,26 +243,56 @@ export function computeMindMapLayout(
       }
 
       let cursorY = bandTopY + (tree.subtreeHeight - childrenTotalHeight) / 2;
-      const childX = x + tree.width + H_GAP;
-      const edgeStartX = toggleCenter ? toggleCenter.x + TOGGLE_RADIUS : x + tree.width;
-      const edgeStartY = nodeY + tree.height / 2;
+      const childBaseX = baseX + tree.width + H_GAP;
+      const parentRightX = toggleCenter ? toggleCenter.x + TOGGLE_RADIUS : nodeX + tree.width;
+      const parentCenterY = nodeY + tree.height / 2;
 
       for (const child of tree.visibleChildren) {
-        const childNodeCenterY = cursorY + child.subtreeHeight / 2;
+        const childBox = place(child, childBaseX, cursorY, totalDx, totalDy);
+        const childCenterY = childBox.y + childBox.height / 2;
+
+        // Adaptive S-curve connector: stays smooth even if a card is dragged above, below, or left of its parent
+        let fromX = parentRightX;
+        const fromY = parentCenterY;
+        let toX = childBox.x;
+        const toY = childCenterY;
+        let cp1X: number;
+        let cp2X: number;
+
+        if (childBox.x >= parentRightX - 14) {
+          const span = Math.max(32, (toX - fromX) * 0.52);
+          cp1X = fromX + span;
+          cp2X = toX - span;
+        } else if (childBox.x + childBox.width <= nodeX + 14) {
+          fromX = nodeX;
+          toX = childBox.x + childBox.width;
+          const span = Math.max(32, (fromX - toX) * 0.52);
+          cp1X = fromX - span;
+          cp2X = toX + span;
+        } else {
+          cp1X = fromX + 46;
+          cp2X = toX - 46;
+        }
+
         edges.push({
-          fromX: edgeStartX,
-          fromY: edgeStartY,
-          toX: childX,
-          toY: childNodeCenterY,
+          fromX,
+          fromY,
+          cp1X,
+          cp1Y: fromY,
+          cp2X,
+          cp2Y: toY,
+          toX,
+          toY,
           depth: child.depth,
         });
-        place(child, childX, cursorY);
         cursorY += child.subtreeHeight + V_GAP;
       }
     }
+
+    return { x: nodeX, y: nodeY, width: tree.width, height: tree.height };
   };
 
-  place(measured, el.x, rootTopY);
+  place(measured, el.x, rootTopY, 0, 0);
 
   let minX = Infinity;
   let minY = Infinity;
@@ -318,10 +370,9 @@ export function drawMindMapElement(
     : 'rgba(100, 116, 139, 0.45)';
 
   for (const edge of layout.edges) {
-    const midX = edge.fromX + (edge.toX - edge.fromX) * 0.52;
     ctx.beginPath();
     ctx.moveTo(edge.fromX, edge.fromY);
-    ctx.bezierCurveTo(midX, edge.fromY, midX, edge.toY, edge.toX, edge.toY);
+    ctx.bezierCurveTo(edge.cp1X, edge.cp1Y, edge.cp2X, edge.cp2Y, edge.toX, edge.toY);
     ctx.stroke();
   }
 
@@ -580,6 +631,71 @@ export function countMindMapNodes(root: MindMapNode): number {
     count += countMindMapNodes(child);
   }
   return count;
+}
+
+/**
+ * Dynamically offsets a single Mind Map card (or its branch) relative to auto-layout.
+ * When `detachChildren` is true (Alt+Drag), counter-offsets direct children so ONLY that
+ * single card moves while its children remain pinned in place.
+ */
+export function offsetMindMapNode(
+  root: MindMapNode,
+  targetId: string,
+  dx: number,
+  dy: number,
+  detachChildren = false
+): MindMapNode {
+  const rdx = Math.round(dx);
+  const rdy = Math.round(dy);
+  if (rdx === 0 && rdy === 0) return root;
+
+  const walk = (node: MindMapNode): MindMapNode => {
+    if (node.id === targetId) {
+      const nextOx = Math.round((node.offsetX || 0) + rdx);
+      const nextOy = Math.round((node.offsetY || 0) + rdy);
+      const nextChildren =
+        detachChildren && node.children && node.children.length > 0
+          ? node.children.map((ch) => ({
+              ...ch,
+              offsetX: Math.round((ch.offsetX || 0) - rdx),
+              offsetY: Math.round((ch.offsetY || 0) - rdy),
+            }))
+          : node.children;
+      return {
+        ...node,
+        offsetX: nextOx,
+        offsetY: nextOy,
+        ...(nextChildren ? { children: nextChildren } : {}),
+      };
+    }
+    if (!node.children || node.children.length === 0) return node;
+    return {
+      ...node,
+      children: node.children.map(walk),
+    };
+  };
+
+  return walk(root);
+}
+
+export function hasMindMapCustomOffsets(root: MindMapNode): boolean {
+  if ((root.offsetX && root.offsetX !== 0) || (root.offsetY && root.offsetY !== 0)) {
+    return true;
+  }
+  for (const child of root.children || []) {
+    if (hasMindMapCustomOffsets(child)) return true;
+  }
+  return false;
+}
+
+export function resetMindMapOffsets(root: MindMapNode): MindMapNode {
+  const { offsetX: _ox, offsetY: _oy, ...rest } = root;
+  void _ox;
+  void _oy;
+  return {
+    ...rest,
+    ...(root.children ? { children: root.children.map(resetMindMapOffsets) } : {}),
+  };
 }
 
 /**

@@ -202,7 +202,14 @@ export function sanitizeElementsForFirestore(elements: CanvasElement[]): Record<
     if (el.type === 'mindmap') {
       let remainingNodes = 80;
       const sanitizeNode = (
-        node: { id: string; text: string; collapsed?: boolean; children?: unknown[] },
+        node: {
+          id: string;
+          text: string;
+          collapsed?: boolean;
+          offsetX?: number;
+          offsetY?: number;
+          children?: unknown[];
+        },
         depth: number
       ): Record<string, unknown> => {
         remainingNodes -= 1;
@@ -213,6 +220,12 @@ export function sanitizeElementsForFirestore(elements: CanvasElement[]): Record<
         if (node.collapsed) {
           out.collapsed = true;
         }
+        if (typeof node.offsetX === 'number' && Number.isFinite(node.offsetX) && node.offsetX !== 0) {
+          out.offsetX = Math.max(-20000, Math.min(20000, Math.round(node.offsetX)));
+        }
+        if (typeof node.offsetY === 'number' && Number.isFinite(node.offsetY) && node.offsetY !== 0) {
+          out.offsetY = Math.max(-20000, Math.min(20000, Math.round(node.offsetY)));
+        }
         if (Array.isArray(node.children) && node.children.length > 0 && depth < 6 && remainingNodes > 0) {
           const cleanChildren: Record<string, unknown>[] = [];
           for (const ch of node.children) {
@@ -220,7 +233,14 @@ export function sanitizeElementsForFirestore(elements: CanvasElement[]): Record<
             if (ch && typeof ch === 'object') {
               cleanChildren.push(
                 sanitizeNode(
-                  ch as { id: string; text: string; collapsed?: boolean; children?: unknown[] },
+                  ch as {
+                    id: string;
+                    text: string;
+                    collapsed?: boolean;
+                    offsetX?: number;
+                    offsetY?: number;
+                    children?: unknown[];
+                  },
                   depth + 1
                 )
               );
